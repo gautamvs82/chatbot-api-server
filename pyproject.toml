@@ -13,15 +13,29 @@ authors = [
     { name = "Gautam Solanki", email = "gautamvs@gmail.com" }
 ]
 dependencies = [
+    "beautifulsoup4>=4.15.0",
     "fastapi>=0.141.1",
+    "fastmcp>=4.1.0",
+    "langchain>=1.4.1",
+    "langchain-classic>=1.0.8",
     "langchain-core>=1.6.2",
     "langchain-ollama>=1.1.0",
+    "langgraph>=1.2.11",
+    "langsmith>=0.12.6",
+    "pandas>=2.3.3",
     "psycopg>=3.3.5",
     "psycopg-binary>=3.3.5",
     "pydantic-settings>=2.15.0",
+    "requests>=2.34.2",
     "sqlmodel>=0.0.42",
     "sse-starlette>=3.4.11",
     "uvicorn>=0.52.4",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=7.0.0",
+    "flake8>=6.0.0",
 ]
 
 [project.optional-dependencies]
