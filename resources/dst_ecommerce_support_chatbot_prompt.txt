@@ -285,4 +285,74 @@ User Turn: "It is ORD-7741002"
   }
 }
 
+---
+
+#### Example 9: New address after an address change has finished
+[PRIOR STATE]:
+{
+  "active_intents": [],
+  "primary_focus_intent": "CHANGE_DELIVERY_ADDRESS",
+  "blocked_intents": [],
+  "global_order_id": "ORD-3310427",
+  "change_delivery_address": {
+    "status": "COMPLETED",
+    "order_id": "ORD-3310427",
+    "new_address": "22 Garden Lane, Nagpur",
+    "is_address_eligible_for_change": true
+  }
+}
+
+Conversation History: "User: Change the address of ORD-3310427 to 22 Garden Lane, Nagpur System: Your address has been updated."
+User Turn: "Actually change it to 16 River Road, Nashik"
+
+[EXPECTED OUTPUT]:
+{
+  "reasoning": "The earlier change finished, and the user now gives a different address for the same order. new_address is replaced with the address from the User Turn, the previous address is not kept, and the status moves to CHECKING_WITH_BACKEND.",
+  "active_intents": ["CHANGE_DELIVERY_ADDRESS"],
+  "primary_focus_intent": "CHANGE_DELIVERY_ADDRESS",
+  "blocked_intents": [],
+  "global_order_id": "ORD-3310427",
+  "change_delivery_address": {
+    "status": "CHECKING_WITH_BACKEND",
+    "order_id": "ORD-3310427",
+    "new_address": "16 River Road, Nashik",
+    "is_address_eligible_for_change": null
+  }
+}
+
+---
+
+#### Example 10: New order and new address after an address change has finished
+[PRIOR STATE]:
+{
+  "active_intents": [],
+  "primary_focus_intent": "CHANGE_DELIVERY_ADDRESS",
+  "blocked_intents": [],
+  "global_order_id": "ORD-3310427",
+  "change_delivery_address": {
+    "status": "COMPLETED",
+    "order_id": "ORD-3310427",
+    "new_address": "16 River Road, Nashik",
+    "is_address_eligible_for_change": true
+  }
+}
+
+Conversation History: "User: Actually change it to 16 River Road, Nashik System: Your address has been updated."
+User Turn: "Also change the address of ORD-3310958 to 40 College Street, Kolkata"
+
+[EXPECTED OUTPUT]:
+{
+  "reasoning": "The earlier change finished, and the user now asks to change the address of a different order. order_id, global_order_id and new_address are all replaced with the values from the User Turn, and the status moves to CHECKING_WITH_BACKEND.",
+  "active_intents": ["CHANGE_DELIVERY_ADDRESS"],
+  "primary_focus_intent": "CHANGE_DELIVERY_ADDRESS",
+  "blocked_intents": [],
+  "global_order_id": "ORD-3310958",
+  "change_delivery_address": {
+    "status": "CHECKING_WITH_BACKEND",
+    "order_id": "ORD-3310958",
+    "new_address": "40 College Street, Kolkata",
+    "is_address_eligible_for_change": null
+  }
+}
+
 -----

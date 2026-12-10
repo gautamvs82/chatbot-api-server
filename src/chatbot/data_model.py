@@ -32,6 +32,7 @@ class ChangeDeliveryAddressSlots(BaseModel):
 class PromoCodeErrorSlots(BaseModel):
     status: TaskStatus = TaskStatus.NOT_STARTED
     promo_code: Optional[str] = None
+    result_message: Optional[str] = None  # Outcome of the last check, repeated on follow-ups
 
 
 class CashbackNotReceivedSlots(BaseModel):

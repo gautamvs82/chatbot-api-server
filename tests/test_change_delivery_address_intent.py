@@ -310,6 +310,16 @@ def test_follow_up_does_not_repeat_a_completed_update(llm_status, message):
     assert INTENT not in conversation.current_chat_bot_state.active_intents
 
 
+def test_completed_follow_up_explains_how_to_change_it_again():
+    conversation = make_conversation(finished_prior())
+
+    messages = run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address=ADDRESS),
+                        "Please update the address to 7 Lake View, Goa")
+
+    assert "please reply with just the new address" in messages[0]
+    conversation.update_delivery_address.assert_not_called()
+
+
 def test_follow_up_where_llm_drops_the_focus_still_gets_a_reply():
     conversation = make_conversation(finished_prior())
 
