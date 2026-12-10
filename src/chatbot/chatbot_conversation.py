@@ -3,10 +3,15 @@ import re
 import time
 from datetime import datetime
 
-from langchain_core.messages import SystemMessage, HumanMessage
+from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
-from .data_model import TaskStatus, ChatBotState, ChangeDeliveryAddressSlots, PromoCodeErrorSlots
+from .data_model import (
+    ChangeDeliveryAddressSlots,
+    ChatBotState,
+    PromoCodeErrorSlots,
+    TaskStatus,
+)
 from .relational_database import RelationalDatabase
 
 # Real order ids are ORD- followed by exactly 7 digits
@@ -47,7 +52,7 @@ def find_order_ids(text):
 
 
 def promo_code_in_text(promo_code, text):
-    return bool(promo_code) and re.search(r"(?<!\w)%s(?!\w)" % re.escape(promo_code), text or "", re.IGNORECASE) is not None
+    return bool(promo_code) and re.search(rf"(?<!\w){re.escape(promo_code)}(?!\w)", text or "", re.IGNORECASE) is not None
 
 
 def normalize_address(text):
@@ -94,7 +99,7 @@ class ChatBotConversation:
         fpr = open(self.UPDATE_STATE_PROMPT_FILE_NAME, "r")
         system_prompt = fpr.read()
         fpr.close()
-        conversation_history = " ".join(map(lambda x: "%s: %s" % (x[0], x[1]), self.conversation_history[:6]))
+        conversation_history = " ".join(f"{x[0]}: {x[1]}" for x in self.conversation_history[-6:])
         state_json = self.current_chat_bot_state.model_dump_json(indent=2)
 
         # Build formatted text cleanly
