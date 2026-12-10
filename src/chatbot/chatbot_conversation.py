@@ -1,14 +1,60 @@
 import json
+import re
 import time
 from datetime import datetime
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_ollama import ChatOllama
 
-from .data_model import TaskStatus, ChatBotState
+from .data_model import TaskStatus, ChatBotState, ChangeDeliveryAddressSlots
 from .relational_database import RelationalDatabase
 
+# Real order ids are ORD- followed by exactly 7 digits
+ORDER_ID_PATTERN = re.compile(r"\bORD-\d{7}\b", re.IGNORECASE)
+SUPPORTED_INTENTS = ("TRACK_DELIVERY_DELAY", "CHANGE_DELIVERY_ADDRESS", "PROMO_CODE_ERRORS", "CASHBACK_NOT_RECEIVED")
+FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED)
+# The intents whose status is set by the code rather than the LLM, with the state field holding their slots
+CORRECTED_INTENTS = {
+    "TRACK_DELIVERY_DELAY": "track_delivery_delay",
+    "CHANGE_DELIVERY_ADDRESS": "change_delivery_address",
+    "CASHBACK_NOT_RECEIVED": "cashback_not_received",
+}
+# Words that show a message is about a flow. The LLM can only move a conversation to a flow the message mentions.
+# Listed in priority order for messages that mention several flows, with address changes first as in the prompt.
+INTENT_KEYWORDS = {
+    "CHANGE_DELIVERY_ADDRESS": re.compile(r"\baddress\b|\bdeliver\b.*\bto\b|\bship\b.*\bto\b", re.IGNORECASE),
+    "CASHBACK_NOT_RECEIVED": re.compile(r"\bcash[\s-]?back\b|\bmoney back\b|\bwallet\b", re.IGNORECASE),
+    "PROMO_CODE_ERRORS": re.compile(r"\b(?:promo|promotional|coupon|voucher|discount|code)\b", re.IGNORECASE),
+    # Phrases rather than the bare word "late", so that an address like "5 Late Road" doesn't count
+    "TRACK_DELIVERY_DELAY": re.compile(
+        r"\b(?:delay|delays|delayed|(?:is|running|so|very|too|delivered|arriving) late|arrive|arrives|arrived|arriving|"
+        r"where is|where's|track|tracking|taking so long|shown up|show up|not delivered|been delivered|eta)\b",
+        re.IGNORECASE),
+}
+INTENT_SLOTS = {**CORRECTED_INTENTS, "PROMO_CODE_ERRORS": "promo_code_errors"}
+
+
+def find_mentioned_intents(text):
+    mentioned = [intent for intent, pattern in INTENT_KEYWORDS.items() if pattern.search(text or "")]
+    # "Where is my cashback?" is about the cashback, not a late delivery. Address changes can be asked alongside a delay.
+    if "TRACK_DELIVERY_DELAY" in mentioned and ("CASHBACK_NOT_RECEIVED" in mentioned or "PROMO_CODE_ERRORS" in mentioned):
+        mentioned.remove("TRACK_DELIVERY_DELAY")
+    return mentioned
+
+
+def find_order_ids(text):
+    return [order_id.upper() for order_id in ORDER_ID_PATTERN.findall(text or "")]
+
+
+def normalize_address(text):
+    # Lets "12 MG Road, Pune" match "12 mg road pune" when checking what the customer typed
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
 class ChatBotConversation:
+    # Set when the LLM couldn't process the current message
+    llm_failed = False
+
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
         self.conversation_history = []
@@ -54,17 +100,22 @@ class ChatBotConversation:
             f'User Turn: "{user_message}"'
         )
 
-        # Convert raw newlines into standard escaped sequence or normalize
-        human_message = raw_message.encode('utf-8').decode('unicode_escape')
-        print("human_message:", human_message)
+        updated_state = None
+        try:
+            # Convert raw newlines into standard escaped sequence or normalize
+            human_message = raw_message.encode('utf-8').decode('unicode_escape')
+            print("human_message:", human_message)
 
-        messages = [
-            SystemMessage(content=system_prompt),
-            HumanMessage(content=human_message)
-        ]
+            messages = [
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=human_message)
+            ]
 
-        # 4. Invoke local model and return instantiated Pydantic object
-        updated_state: ChatBotState = structured_llm.invoke(messages)
+            # 4. Invoke local model and return instantiated Pydantic object
+            updated_state: ChatBotState = structured_llm.invoke(messages)
+        except Exception as e:
+            # The model can abort or return invalid output. The customer's message is still recorded below.
+            print("LLM failed to process the message:", e)
         print("Message is processed.")
         self.conversation_history.append(("User", user_message))
         message_data = {
@@ -74,10 +125,163 @@ class ChatBotConversation:
             "sent_at": sent_at
         }
         self.relational_database.add_message(username, conversation_id, message_data)
-        print("Updated state:", updated_state.model_dump_json(indent=2))
+        if updated_state is not None:
+            print("Updated state:", updated_state.model_dump_json(indent=2))
         return updated_state
 
-    def validate_and_correct(self, username, conversation_id, updated_chat_bot_state):
+    def _customer_messages(self):
+        return [message for sender, message in self.conversation_history if sender == "User"]
+
+    def _resolve_order_id(self, updated_chat_bot_state, slot_order_id, prior_order_id, user_message):
+        # An id in this message wins. An id from the LLM or an earlier turn only counts if the customer typed it.
+        customer_order_ids = {order_id for message in self._customer_messages() for order_id in find_order_ids(message)}
+        candidates = (slot_order_id, updated_chat_bot_state.global_order_id, prior_order_id,
+                      self.current_chat_bot_state.global_order_id)
+        return next(iter(find_order_ids(user_message)), None) or \
+            next((candidate for candidate in candidates if candidate in customer_order_ids), None)
+
+    def _finish_intent(self, slots, intent, status):
+        state = self.current_chat_bot_state
+        slots.status = status
+        if intent in state.active_intents:
+            state.active_intents.remove(intent)
+        if status == TaskStatus.FAILED and intent not in state.blocked_intents:
+            state.blocked_intents.append(intent)
+
+    def _correct_address_state(self, updated_chat_bot_state, user_message):
+        # This flow changes a real delivery, so its status, order id and address are not taken on trust from the LLM.
+        intent = "CHANGE_DELIVERY_ADDRESS"
+        prior = ChangeDeliveryAddressSlots.model_validate(self.current_chat_bot_state.change_delivery_address)
+        llm_address = updated_chat_bot_state.change_delivery_address.new_address
+        normalized_address = normalize_address(llm_address)
+
+        def typed_in(messages):
+            return bool(normalized_address) and any(normalized_address in normalize_address(message) for message in messages)
+
+        if prior.status in FINISHED_STATUSES and prior.order_id is not None:
+            # Only details typed in this message start a new request. Anything else must not change the address again.
+            new_order_id = next((order_id for order_id in find_order_ids(user_message) if order_id != prior.order_id), None)
+            new_address = llm_address if typed_in([user_message]) else None
+            is_new_address = new_address is not None and normalized_address != normalize_address(prior.new_address)
+            if new_order_id is None and not is_new_address:
+                updated_chat_bot_state.change_delivery_address = prior
+                updated_chat_bot_state.global_order_id = prior.order_id
+                if intent in updated_chat_bot_state.active_intents:
+                    updated_chat_bot_state.active_intents.remove(intent)
+                return
+            order_id = new_order_id or prior.order_id
+            if intent not in updated_chat_bot_state.active_intents:
+                updated_chat_bot_state.active_intents.append(intent)
+            if intent in updated_chat_bot_state.blocked_intents:
+                updated_chat_bot_state.blocked_intents.remove(intent)
+        else:
+            order_id = self._resolve_order_id(updated_chat_bot_state, updated_chat_bot_state.change_delivery_address.order_id,
+                                              prior.order_id, user_message)
+            customer_messages = self._customer_messages()
+            if typed_in(customer_messages):
+                new_address = llm_address
+            else:
+                normalized_prior = normalize_address(prior.new_address)
+                new_address = prior.new_address if normalized_prior and any(
+                    normalized_prior in normalize_address(message) for message in customer_messages) else None
+
+        updated_chat_bot_state.change_delivery_address = ChangeDeliveryAddressSlots(
+            status=TaskStatus.CHECKING_WITH_BACKEND if order_id and new_address else TaskStatus.COLLECTING_SLOTS,
+            order_id=order_id, new_address=new_address)
+        if order_id:
+            updated_chat_bot_state.global_order_id = order_id
+
+    def _correct_order_lookup_state(self, updated_chat_bot_state, intent, user_message):
+        # For intents that only need an order id. Order ids and status are not taken on trust from the LLM: they come
+        # from what the customer typed and from the previous turn's state.
+        slot_name = CORRECTED_INTENTS[intent]
+        slots_class = type(getattr(updated_chat_bot_state, slot_name))
+        # State loaded from the database holds its task slots as plain dicts
+        prior = slots_class.model_validate(getattr(self.current_chat_bot_state, slot_name))
+
+        if prior.status in FINISHED_STATUSES and prior.order_id is not None:
+            new_order_id = next((order_id for order_id in find_order_ids(user_message) if order_id != prior.order_id), None)
+            if new_order_id is None:
+                # Same order: keep the result, so a follow-up can't repeat the lookup or raise a second ticket
+                setattr(updated_chat_bot_state, slot_name, prior)
+                updated_chat_bot_state.global_order_id = prior.order_id
+                if intent in updated_chat_bot_state.active_intents:
+                    updated_chat_bot_state.active_intents.remove(intent)
+                return
+            setattr(updated_chat_bot_state, slot_name,
+                    slots_class(status=TaskStatus.CHECKING_WITH_BACKEND, order_id=new_order_id))
+            updated_chat_bot_state.global_order_id = new_order_id
+            if intent not in updated_chat_bot_state.active_intents:
+                updated_chat_bot_state.active_intents.append(intent)
+            if intent in updated_chat_bot_state.blocked_intents:
+                updated_chat_bot_state.blocked_intents.remove(intent)
+            return
+
+        order_id = self._resolve_order_id(updated_chat_bot_state, getattr(updated_chat_bot_state, slot_name).order_id,
+                                          prior.order_id, user_message)
+        setattr(updated_chat_bot_state, slot_name, slots_class(
+            status=TaskStatus.CHECKING_WITH_BACKEND if order_id else TaskStatus.COLLECTING_SLOTS, order_id=order_id))
+        if order_id:
+            updated_chat_bot_state.global_order_id = order_id
+
+    def _correct_focus_intent(self, updated_chat_bot_state):
+        focus = updated_chat_bot_state.primary_focus_intent
+        prior_focus = self.current_chat_bot_state.primary_focus_intent
+        updated_chat_bot_state.active_intents = [intent for intent in updated_chat_bot_state.active_intents
+                                                 if intent in SUPPORTED_INTENTS]
+        if focus is None:
+            # A message that names no intent (e.g. "thanks") must still get a reply from these flows
+            if prior_focus in CORRECTED_INTENTS:
+                updated_chat_bot_state.primary_focus_intent = prior_focus
+        elif focus not in SUPPORTED_INTENTS:
+            # The LLM sometimes puts other values here, such as an order id
+            print("Ignoring unknown primary_focus_intent:", focus)
+            candidates = updated_chat_bot_state.active_intents + [prior_focus]
+            updated_chat_bot_state.primary_focus_intent = next((intent for intent in candidates
+                                                                if intent in SUPPORTED_INTENTS), None)
+
+    def _route_by_keywords(self, updated_chat_bot_state, user_message):
+        llm_focus = updated_chat_bot_state.primary_focus_intent
+        previous_state = self.current_chat_bot_state
+        prior_focus = previous_state.primary_focus_intent
+        mentioned = find_mentioned_intents(user_message)
+
+        if len(mentioned) == 1:
+            focus = mentioned[0]
+        elif mentioned:
+            focus = next((intent for intent in (llm_focus, prior_focus) if intent in mentioned), mentioned[0])
+        elif llm_focus is not None and prior_focus in SUPPORTED_INTENTS:
+            # e.g. "Thanks" or "It is ORD-1234567": nothing in the message asks to change flows
+            focus = prior_focus
+        else:
+            focus = llm_focus
+        if focus == llm_focus:
+            return
+
+        print("Routing to %s instead of the LLM's %s" % (focus, llm_focus))
+        updated_chat_bot_state.primary_focus_intent = focus
+        if llm_focus is not None:
+            # The rejected flow wasn't asked for, so what the LLM changed in it this turn doesn't count
+            slot_name = INTENT_SLOTS[llm_focus]
+            slots_class = type(getattr(updated_chat_bot_state, slot_name))
+            setattr(updated_chat_bot_state, slot_name, slots_class.model_validate(getattr(previous_state, slot_name)))
+            if llm_focus in updated_chat_bot_state.active_intents and llm_focus not in previous_state.active_intents:
+                updated_chat_bot_state.active_intents.remove(llm_focus)
+        if focus not in updated_chat_bot_state.active_intents:
+            updated_chat_bot_state.active_intents.append(focus)
+
+    def validate_and_correct(self, username, conversation_id, updated_chat_bot_state, user_message):
+        self._correct_focus_intent(updated_chat_bot_state)
+        self._route_by_keywords(updated_chat_bot_state, user_message)
+
+        # A finished task can't be reopened, or marked finished, by a turn about something else
+        for intent, slot_name in CORRECTED_INTENTS.items():
+            if updated_chat_bot_state.primary_focus_intent != intent:
+                slots = getattr(updated_chat_bot_state, slot_name)
+                prior = type(slots).model_validate(getattr(self.current_chat_bot_state, slot_name))
+                if prior.status in FINISHED_STATUSES or slots.status in FINISHED_STATUSES:
+                    setattr(updated_chat_bot_state, slot_name, prior)
+
         if updated_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
             if updated_chat_bot_state.promo_code_errors.status == TaskStatus.NOT_STARTED:
                 updated_chat_bot_state.promo_code_errors.status = TaskStatus.COLLECTING_SLOTS
@@ -85,12 +289,11 @@ class ChatBotConversation:
                     updated_chat_bot_state.promo_code_errors.promo_code is not None):
                 updated_chat_bot_state.promo_code_errors.status = TaskStatus.CHECKING_WITH_BACKEND
         elif updated_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS":
-            if updated_chat_bot_state.change_delivery_address.status == TaskStatus.NOT_STARTED:
-                updated_chat_bot_state.change_delivery_address.status = TaskStatus.COLLECTING_SLOTS
-            if (updated_chat_bot_state.change_delivery_address.status == TaskStatus.COLLECTING_SLOTS and
-                    updated_chat_bot_state.change_delivery_address.order_id is not None and
-                    updated_chat_bot_state.change_delivery_address.new_address is not None):
-                updated_chat_bot_state.change_delivery_address.status = TaskStatus.CHECKING_WITH_BACKEND
+            self._correct_address_state(updated_chat_bot_state, user_message)
+        elif updated_chat_bot_state.primary_focus_intent == "CASHBACK_NOT_RECEIVED":
+            self._correct_order_lookup_state(updated_chat_bot_state, "CASHBACK_NOT_RECEIVED", user_message)
+        elif updated_chat_bot_state.primary_focus_intent == "TRACK_DELIVERY_DELAY":
+            self._correct_order_lookup_state(updated_chat_bot_state, "TRACK_DELIVERY_DELAY", user_message)
         else:
             pass
         self.current_chat_bot_state = updated_chat_bot_state
@@ -153,8 +356,192 @@ class ChatBotConversation:
     def update_delivery_address(self, order_id, new_address):
         return True
 
+    def get_cashback_details(self, order_id):
+        # Mock backend lookup. cashback_status is one of NOT_ELIGIBLE, PENDING, CREDITED, OVERDUE.
+        return {
+            "order_id": order_id,
+            "cashback_status": "PENDING",
+            "cashback_amount": 150.0,
+            "expected_credit_date": "2026-12-20",
+            "credited_on": None,
+            "credited_to": "wallet",
+            "ineligibility_reason": None,
+        }
+
+    def raise_cashback_ticket(self, order_id):
+        # Mock ticket creation for overdue cashback. Returns a ticket id, or None on failure.
+        return f"TKT-CB-{order_id}"
+
+    def get_delivery_delay_details(self, order_id):
+        # Mock backend lookup. delivery_status is one of ON_TIME, DELAYED, DELIVERED, NOT_FOUND.
+        return {
+            "order_id": order_id,
+            "delivery_status": "DELAYED",
+            "delay_reason": "of bad weather on the delivery route",
+            "revised_eta": "2026-12-20",
+            "delivered_on": None,
+        }
+
+    def _send(self, username, conversation_id, message):
+        self.conversation_history.append(("System", message))
+        return self.generate_message_update(username=username, conversation_id=conversation_id, message=message)
+
+    def _save_state(self, username, conversation_id):
+        if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
+            print("Failed to update conversation state.")
+
+    def _delivery_delay_summary(self, delay):
+        if delay.delivery_status == "DELIVERED":
+            return "Our records show that order %s was delivered on %s." % (delay.order_id, delay.delivered_on)
+        if delay.delivery_status == "ON_TIME":
+            return "Your order %s is on time and should arrive by %s." % (delay.order_id, delay.revised_eta)
+        if delay.delivery_status == "DELAYED":
+            return "Your order %s is delayed because %s. It should now arrive by %s." % \
+                (delay.order_id, delay.delay_reason, delay.revised_eta)
+        return "I couldn't find delivery details for order %s. Please check the order id." % delay.order_id
+
+    def _generate_delivery_delay_responses(self, username, conversation_id):
+        delay = self.current_chat_bot_state.track_delivery_delay
+
+        if delay.status in FINISHED_STATUSES:
+            yield self._send(username, conversation_id, self._delivery_delay_summary(delay) +
+                             " If your question is about a different order, please share its order id.")
+            return
+
+        if delay.status != TaskStatus.CHECKING_WITH_BACKEND:
+            yield self._send(username, conversation_id,
+                             "Could you please share the order id for the delivery you're asking about ? It looks like ORD-1234567.")
+            return
+
+        yield self._send(username, conversation_id, "I'm checking the delivery details for order %s ..." % delay.order_id)
+        details = self.get_delivery_delay_details(delay.order_id)
+        print("delivery_delay_details:", details)
+        delay.delivery_status = details["delivery_status"]
+        delay.delay_reason = details.get("delay_reason")
+        delay.revised_eta = details.get("revised_eta")
+        delay.delivered_on = details.get("delivered_on")
+        final_status = TaskStatus.COMPLETED if delay.delivery_status in ("ON_TIME", "DELAYED", "DELIVERED") else TaskStatus.FAILED
+        self._finish_intent(delay, "TRACK_DELIVERY_DELAY", final_status)
+        self._save_state(username, conversation_id)
+        yield self._send(username, conversation_id, self._delivery_delay_summary(delay))
+
+    def _generate_pending_delay_responses(self, username, conversation_id):
+        # "Order X is late, change the address to Y": the address change goes first, then the delay gets answered
+        state = self.current_chat_bot_state
+        if "TRACK_DELIVERY_DELAY" not in state.active_intents or state.change_delivery_address.status not in FINISHED_STATUSES:
+            return
+        state.primary_focus_intent = "TRACK_DELIVERY_DELAY"
+        self._correct_order_lookup_state(state, "TRACK_DELIVERY_DELAY", "")
+        self._save_state(username, conversation_id)
+        for event in self._generate_delivery_delay_responses(username, conversation_id):
+            yield event
+
+    def _generate_address_responses(self, username, conversation_id):
+        address = self.current_chat_bot_state.change_delivery_address
+        intent = "CHANGE_DELIVERY_ADDRESS"
+
+        if address.status in FINISHED_STATUSES:
+            if address.status == TaskStatus.COMPLETED:
+                summary = "The delivery address for order %s was already updated to %s." % (address.order_id, address.new_address)
+            elif address.is_address_eligible_for_change is False:
+                summary = "Order %s is not eligible for the address change." % address.order_id
+            else:
+                summary = "The address update for order %s encountered an error. Backend team is looking into it..." % address.order_id
+            yield self._send(username, conversation_id,
+                             summary + " If you need a different order or address, please share it.")
+            return
+
+        if address.status != TaskStatus.CHECKING_WITH_BACKEND:
+            missing_fields = []
+            if address.order_id is None:
+                missing_fields.append("order id")
+            if address.new_address is None:
+                missing_fields.append("delivery address")
+            yield self._send(username, conversation_id, "Could you please share %s ?" % " and ".join(missing_fields))
+            return
+
+        yield self._send(username, conversation_id, "I'm checking with the backend ...")
+        time.sleep(1.0)
+        (is_eligible, reason) = self.is_eligibile_for_address_change(address.order_id)
+        address.is_address_eligible_for_change = is_eligible
+        self._save_state(username, conversation_id)
+
+        if not is_eligible:
+            self._finish_intent(address, intent, TaskStatus.FAILED)
+            self._save_state(username, conversation_id)
+            yield self._send(username, conversation_id, "Your order is not eligible for the address change as %s." % reason)
+            return
+
+        yield self._send(username, conversation_id, "Your order is eligible for the address change.")
+        address.status = TaskStatus.READY_FOR_EXECUTION
+        yield self._send(username, conversation_id, "Updating the delivery address...")
+        time.sleep(1.0)
+        address_updated = self.update_delivery_address(order_id=address.order_id, new_address=address.new_address)
+        # Saved before the reply goes out, so a dropped connection can't lead to the address being changed twice
+        self._finish_intent(address, intent, TaskStatus.COMPLETED if address_updated else TaskStatus.FAILED)
+        self._save_state(username, conversation_id)
+        yield self._send(username, conversation_id, "Your address has been updated." if address_updated
+                         else "Your address update encountered an error. Backend team is looking into it...")
+
+    def _generate_cashback_responses(self, username, conversation_id):
+        cashback = self.current_chat_bot_state.cashback_not_received
+        intent = "CASHBACK_NOT_RECEIVED"
+
+        if cashback.status in FINISHED_STATUSES:
+            if cashback.ticket_id:
+                summary = ("The cashback for order %s is delayed. Ticket %s is open and our team will credit it "
+                           "within 3 business days of the ticket being raised." % (cashback.order_id, cashback.ticket_id))
+            else:
+                summary = "I've already checked the cashback for order %s (status: %s)." % (cashback.order_id, cashback.cashback_status)
+            yield self._send(username, conversation_id,
+                             summary + " If your question is about a different order, please share its order id.")
+            return
+
+        if cashback.status != TaskStatus.CHECKING_WITH_BACKEND:
+            yield self._send(username, conversation_id, "Could you please share the order id for which you haven't received the cashback ? It looks like ORD-1234567.")
+            return
+
+        yield self._send(username, conversation_id, "I'm checking the cashback details for order %s ..." % cashback.order_id)
+        details = self.get_cashback_details(cashback.order_id)
+        print("cashback_details:", details)
+        cashback.cashback_status = details["cashback_status"]
+        cashback.cashback_amount = details["cashback_amount"]
+        cashback.status = TaskStatus.READY_FOR_EXECUTION
+        self._save_state(username, conversation_id)
+
+        final_status = TaskStatus.COMPLETED
+        amount = details["cashback_amount"] or 0
+        if details["cashback_status"] == "NOT_ELIGIBLE":
+            reason = details.get("ineligibility_reason") or "it does not meet the cashback offer terms"
+            message = "Order %s is not eligible for cashback as %s." % (cashback.order_id, reason)
+            final_status = TaskStatus.FAILED
+        elif details["cashback_status"] == "CREDITED":
+            credited_on = " on %s" % details["credited_on"] if details.get("credited_on") else ""
+            message = ("Cashback of %.2f rupees for order %s was already credited to your %s%s. "
+                       "Please check your %s transaction history." %
+                       (amount, cashback.order_id, details["credited_to"], credited_on, details["credited_to"]))
+        elif details["cashback_status"] == "PENDING":
+            message = ("Cashback of %.2f rupees for order %s is being processed and will be credited to your %s by %s." %
+                       (amount, cashback.order_id, details["credited_to"], details["expected_credit_date"]))
+        else:  # OVERDUE or unknown status: escalate
+            ticket_id = self.raise_cashback_ticket(cashback.order_id)
+            if ticket_id:
+                cashback.ticket_id = ticket_id
+                message = ("Sorry, the cashback of %.2f rupees for order %s is delayed. I've raised ticket %s "
+                           "and our team will credit it to your %s within 3 business days." %
+                           (amount, cashback.order_id, ticket_id, details["credited_to"]))
+            else:
+                message = "Sorry, the cashback for order %s is delayed and I couldn't raise a ticket. Backend team is looking into it..." % cashback.order_id
+                final_status = TaskStatus.FAILED
+        yield self._send(username, conversation_id, message)
+
+        self._finish_intent(cashback, intent, final_status)
+        self._save_state(username, conversation_id)
+
     async def generate_responses(self, username, conversation_id):
-        if self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
+        if self.llm_failed:
+            yield self._send(username, conversation_id, "Sorry, I couldn't process that just now. Please try again.")
+        elif self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
             if self.current_chat_bot_state.promo_code_errors.status == TaskStatus.COLLECTING_SLOTS:
                 if self.current_chat_bot_state.promo_code_errors.promo_code is None:
                     response_message = "Could you please share the promo code ?"
@@ -191,72 +578,18 @@ class ChatBotConversation:
                 if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
                     print("Failed to update conversation state.")
         elif self.current_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS":
-            if self.current_chat_bot_state.change_delivery_address.status == TaskStatus.COLLECTING_SLOTS:
-                missing_fields = []
-                if self.current_chat_bot_state.change_delivery_address.order_id is None:
-                    missing_fields.append("order id")
-                if self.current_chat_bot_state.change_delivery_address.new_address is None:
-                    missing_fields.append("delivery address")
-                if missing_fields:
-                    response_message = "Could you please share %s ?" % " and ".join(missing_fields)
-                    self.conversation_history.append(("System", response_message))
-                    yield self.generate_message_update(username=username,
-                                                       conversation_id=conversation_id,
-                                                       message=response_message)
-                else:
-                    self.current_chat_bot_state.change_delivery_address.status = TaskStatus.CHECKING_WITH_BACKEND
-                    if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
-                        print("Failed to update conversation state.")
-
-            if self.current_chat_bot_state.change_delivery_address.status == TaskStatus.CHECKING_WITH_BACKEND:
-                response_message = "I'm checking with the backend ..."
-                self.conversation_history.append(("System", response_message))
-                yield self.generate_message_update(username=username,
-                                                   conversation_id=conversation_id,
-                                                   message=response_message)
-                time.sleep(1.0)
-                (is_eligible, reason) = self.is_eligibile_for_address_change(self.current_chat_bot_state.change_delivery_address.order_id)
-                self.current_chat_bot_state.change_delivery_address.is_address_eligible_for_change = is_eligible
-                if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
-                    print("Failed to update conversation state.")
-                if is_eligible:
-                    response_message = "Your address eligible for address change."
-                    self.conversation_history.append(("System", response_message))
-                    yield self.generate_message_update(username=username,
-                                                       conversation_id=conversation_id,
-                                                       message=response_message)
-                    self.current_chat_bot_state.change_delivery_address.status = TaskStatus.READY_FOR_EXECUTION
-                    response_message = "Updating the delivery address..."
-                    self.conversation_history.append(("System", response_message))
-                    yield self.generate_message_update(username=username,
-                                                       conversation_id=conversation_id,
-                                                       message=response_message)
-                    time.sleep(1.0)
-                    address_updated = self.update_delivery_address(order_id=self.current_chat_bot_state.change_delivery_address.order_id,
-                                                                   new_address=self.current_chat_bot_state.change_delivery_address.new_address)
-                    if address_updated:
-                        responses_message = "Your address has been updated."
-                    else:
-                        responses_message = "Your address update encountered an error. Backend team is looking into it..."
-                    self.conversation_history.append(("System", responses_message))
-                    yield self.generate_message_update(username=username,
-                                                       conversation_id=conversation_id,
-                                                       message=responses_message)
-                    self.current_chat_bot_state.change_delivery_address.status = TaskStatus.COMPLETED
-                    self.current_chat_bot_state.active_intents.remove("CHANGE_DELIVERY_ADDRESS")
-                    if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
-                        print("Failed to update conversation state.")
-                else:
-                    response_message = "Your order is not eligible for the address change as %s." % reason
-                    self.conversation_history.append(("System", response_message))
-                    yield self.generate_message_update(username=username,
-                                                       conversation_id=conversation_id,
-                                                       message=response_message)
-                    self.current_chat_bot_state.change_delivery_address.status = TaskStatus.FAILED
-                    self.current_chat_bot_state.active_intents.remove("CHANGE_DELIVERY_ADDRESS")
-                    self.current_chat_bot_state.blocked_intents.append("CHANGE_DELIVERY_ADDRESS")
-                    if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
-                        print("Failed to update conversation state.")
+            already_finished = self.current_chat_bot_state.change_delivery_address.status in FINISHED_STATUSES
+            for event in self._generate_address_responses(username, conversation_id):
+                yield event
+            if not already_finished:
+                for event in self._generate_pending_delay_responses(username, conversation_id):
+                    yield event
+        elif self.current_chat_bot_state.primary_focus_intent == "TRACK_DELIVERY_DELAY":
+            for event in self._generate_delivery_delay_responses(username, conversation_id):
+                yield event
+        elif self.current_chat_bot_state.primary_focus_intent == "CASHBACK_NOT_RECEIVED":
+            for event in self._generate_cashback_responses(username, conversation_id):
+                yield event
 
         yield self.generate_message_complete(username=username,
                                              conversation_id=conversation_id)
@@ -269,7 +602,11 @@ class ChatBotConversation:
         self.conversation_history = self.relational_database.get_message_history(username=username,
                                                                                  conversation_id=conversation_id)
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
-        self.validate_and_correct(username, conversation_id, updated_state)
+        if updated_state is None:
+            # The saved state is left as it was, so the customer can simply try again
+            self.llm_failed = True
+            return
+        self.validate_and_correct(username, conversation_id, updated_state, message)
 
     def close(self, username, conversation_id, closed_by, close_reason):
         now = datetime.now()
