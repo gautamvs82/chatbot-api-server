@@ -46,7 +46,14 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    ```bash
    uv run pytest
    ```
-   They don't need Ollama or PostgreSQL.
+   They don't need Ollama or PostgreSQL. The integration tests in `tests/integration/` run whole conversations
+   through the HTTP API against the real model and database, so they need both and are left out by default. Run them
+   with:
+   ```bash
+   uv run pytest -m integration
+   ```
+   They skip with a message if Ollama, the model or the database isn't available, and save their conversations in
+   the database under the user `integration.test`.
 
 5. Start the HTTP server from the project root, since it reads `.env` and `resources/` from the current directory:
    ```bash

@@ -50,4 +50,9 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+# Integration tests need Ollama and PostgreSQL, so they only run when asked for: uv run pytest -m integration
+addopts = "-m 'not integration'"
+markers = [
+    "integration: runs a whole conversation against the real Ollama model and PostgreSQL database",
+]
 
