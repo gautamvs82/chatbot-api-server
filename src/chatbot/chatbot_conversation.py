@@ -294,6 +294,16 @@ class ChatBotConversation:
             return None
         return "%s %s" % (SORRY_PREFIX, ANYTHING_ELSE_QUESTION)
 
+    def _fallback_state(self, user_message):
+        # Used when the LLM fails, e.g. with an invalid status value. Routing, order ids and statuses are worked out by
+        # the code from the message anyway, so starting from the previous state still lets the customer switch flows
+        # ("before that, update my address") or give an order id. Returns None when the message can't be placed.
+        prior = self.current_chat_bot_state
+        if not find_mentioned_intents(user_message) and prior.primary_focus_intent not in SUPPORTED_INTENTS:
+            return None
+        print("LLM failed, continuing from the previous state and the message's keywords")
+        return ChatBotState.model_validate(prior.model_dump(warnings=False))
+
     def _customer_messages(self):
         return [message for sender, message in self.conversation_history if sender == "User"]
 
@@ -830,6 +840,8 @@ class ChatBotConversation:
             self._record_user_message(username, conversation_id, message, message_id, sent_at)
             return
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
+        if updated_state is None:
+            updated_state = self._fallback_state(message)
         if updated_state is None:
             # The saved state is left as it was, so the customer can simply try again
             self.llm_failed = True

@@ -62,28 +62,30 @@ def test_llm_error_gets_an_apology_instead_of_an_exception(error):
 def test_customer_message_and_apology_are_recorded():
     conversation = make_conversation(ConnectionError("down"))
 
-    send(conversation, "Where is my order?")
+    send(conversation, "Okay, when will it come?")
 
     saved = [call.args[2] for call in conversation.relational_database.add_message.call_args_list]
-    assert [(item["sender"], item["message"]) for item in saved] == [("User", "Where is my order?"), ("System", SORRY)]
+    assert [(item["sender"], item["message"]) for item in saved] == [("User", "Okay, when will it come?"),
+                                                                     ("System", SORRY)]
 
 
 def test_saved_state_is_left_unchanged_so_the_customer_can_retry():
     conversation = make_conversation(ConnectionError("down"))
 
-    send(conversation, "Where is my order?")
+    send(conversation, "Okay, when will it come?")
 
     conversation.relational_database.update_chat_bot_state.assert_not_called()
 
 
-def test_no_backend_is_called_when_the_llm_fails():
+def test_fallback_never_uses_an_order_id_the_customer_did_not_type():
     saved = {"primary_focus_intent": "TRACK_DELIVERY_DELAY",
              "track_delivery_delay": {"status": "CHECKING_WITH_BACKEND", "order_id": ORDER_ID}}
     conversation = make_conversation(ConnectionError("down"), saved_state=saved)
 
-    send(conversation, "Where is %s?" % ORDER_ID)
+    events = send(conversation, "Where is my order?")
 
     conversation.get_delivery_delay_details.assert_not_called()
+    assert "share the order id" in replies(events)[0]
 
 
 def test_message_that_cannot_be_escape_decoded_gets_an_apology():
@@ -101,3 +103,55 @@ def test_normal_turn_is_unaffected():
 
     assert SORRY not in replies(events)
     assert "share the order id" in replies(events)[0]
+
+
+PROMO_COLLECTING = {"primary_focus_intent": "PROMO_CODE_ERRORS", "active_intents": ["PROMO_CODE_ERRORS"],
+                    "promo_code_errors": {"status": "COLLECTING_SLOTS"}}
+PROMO_HISTORY = [("User", "Hi, I'm getting promo code errors"), ("System", "Could you please share the promo code ?")]
+
+
+@pytest.mark.parametrize("error", ERRORS, ids=["aborted", "connection", "invalid-output"])
+def test_switching_to_an_address_change_works_when_the_llm_fails(error):
+    # The conversation from the bug report: the LLM returned an invalid status and the turn used to fail
+    conversation = make_conversation(error, saved_state=PROMO_COLLECTING, history=PROMO_HISTORY)
+
+    events = send(conversation, "But, before that, could you please update the address for my last order ?")
+
+    assert replies(events) == ["Could you please share order id and delivery address ?"]
+    state = conversation.current_chat_bot_state
+    assert state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS"
+    assert state.promo_code_errors.status == "COLLECTING_SLOTS"
+
+
+def test_order_id_is_still_read_when_the_llm_fails():
+    saved = {"primary_focus_intent": "TRACK_DELIVERY_DELAY", "active_intents": ["TRACK_DELIVERY_DELAY"],
+             "track_delivery_delay": {"status": "COLLECTING_SLOTS"}}
+    conversation = make_conversation(ConnectionError("down"), saved_state=saved)
+    conversation.get_delivery_delay_details.return_value = {
+        "order_id": ORDER_ID, "delivery_status": "ON_TIME", "revised_eta": "2026-12-20"}
+
+    events = send(conversation, "It is %s" % ORDER_ID)
+
+    conversation.get_delivery_delay_details.assert_called_once_with(ORDER_ID)
+    assert SORRY not in replies(events)
+
+
+def test_new_flow_from_scratch_works_when_the_llm_fails():
+    conversation = make_conversation(ConnectionError("down"))
+
+    events = send(conversation, "I haven't received my cashback")
+
+    assert conversation.current_chat_bot_state.primary_focus_intent == "CASHBACK_NOT_RECEIVED"
+    assert "share the order id" in replies(events)[0]
+
+
+def test_fallback_never_changes_an_address_the_customer_did_not_type():
+    saved = {"primary_focus_intent": "CHANGE_DELIVERY_ADDRESS", "active_intents": ["CHANGE_DELIVERY_ADDRESS"],
+             "change_delivery_address": {"status": "CHECKING_WITH_BACKEND", "order_id": ORDER_ID,
+                                         "new_address": "22 Garden Lane, Nagpur"}}
+    conversation = make_conversation(ConnectionError("down"), saved_state=saved)
+    conversation.update_delivery_address = MagicMock()
+
+    send(conversation, "Change the address of %s" % ORDER_ID)
+
+    conversation.update_delivery_address.assert_not_called()
