@@ -16,7 +16,12 @@ from .data_model import (
 from .relational_database import RelationalDatabase
 
 # Real order ids are ORD- followed by exactly 7 digits
-ORDER_ID_PATTERN = re.compile(r"\bORD-\d{7}\b", re.IGNORECASE)
+ORDER_ID_PATTERN = re.compile(r"ORD-\d{7}", re.IGNORECASE)
+# Anything the customer may have meant as an order id: "ORD-" or "ORD" and a digit, up to the end of the word.
+# "ORD-0000123313424124" or "ORD-12a" are attempts at an order id, while "order" is not.
+ORDER_ID_LIKE_PATTERN = re.compile(r"\bORD(?:-[A-Z0-9-]*|\d[A-Z0-9-]*)", re.IGNORECASE)
+# The flows that need an order id, which reply to a mistyped one by saying it is invalid
+ORDER_ID_INTENTS = ("TRACK_DELIVERY_DELAY", "CHANGE_DELIVERY_ADDRESS", "CASHBACK_NOT_RECEIVED")
 SUPPORTED_INTENTS = ("TRACK_DELIVERY_DELAY", "CHANGE_DELIVERY_ADDRESS", "PROMO_CODE_ERRORS", "CASHBACK_NOT_RECEIVED")
 FINISHED_STATUSES = (TaskStatus.COMPLETED, TaskStatus.FAILED)
 # The intents whose status is set by the code rather than the LLM, with the state field holding their slots
@@ -129,8 +134,22 @@ def find_mentioned_intents(text):
     return mentioned
 
 
+def _order_id_like_words(text):
+    return [word.rstrip("-").upper() for word in ORDER_ID_LIKE_PATTERN.findall(text or "")]
+
+
 def find_order_ids(text):
-    return [order_id.upper() for order_id in ORDER_ID_PATTERN.findall(text or "")]
+    # A whole word must be a valid id, so "ORD-12345678" or "ORD-1234567-8" doesn't count as "ORD-1234567"
+    return [word for word in _order_id_like_words(text) if ORDER_ID_PATTERN.fullmatch(word)]
+
+
+def find_invalid_order_ids(text):
+    return [word for word in _order_id_like_words(text) if not ORDER_ID_PATTERN.fullmatch(word)]
+
+
+def invalid_order_id_message(order_ids):
+    return ("The order id %s you provided is invalid. A valid order id looks like ORD-1234567, with 7 digits after "
+            "ORD-. Could you please check and share the correct order id ?" % ", ".join(order_ids))
 
 
 def promo_code_in_text(promo_code, text):
@@ -149,6 +168,8 @@ class ChatBotConversation:
     direct_reply = None
     # Set when the customer sounds frustrated, so the flow's replies start with an apology
     frustrated = False
+    # Mistyped order ids in the current message, when it has no valid one
+    invalid_order_ids = ()
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
@@ -256,7 +277,7 @@ class ChatBotConversation:
         # Returns None if the message also asks for something, so the usual handling (with an apology) applies.
         state = self.current_chat_bot_state
         focus = state.primary_focus_intent
-        if not is_frustrated(user_message) or find_order_ids(user_message) or self._flow_awaiting_customer():
+        if not is_frustrated(user_message) or _order_id_like_words(user_message) or self._flow_awaiting_customer():
             return None
         if any(intent != focus for intent in find_mentioned_intents(user_message)):
             return None
@@ -278,6 +299,9 @@ class ChatBotConversation:
 
     def _resolve_order_id(self, updated_chat_bot_state, slot_order_id, prior_order_id, user_message):
         # An id in this message wins. An id from the LLM or an earlier turn only counts if the customer typed it.
+        if self.invalid_order_ids:
+            # The customer meant a new order but mistyped its id, so an earlier id must not be used in its place
+            return None
         customer_order_ids = {order_id for message in self._customer_messages() for order_id in find_order_ids(message)}
         candidates = (slot_order_id, updated_chat_bot_state.global_order_id, prior_order_id,
                       self.current_chat_bot_state.global_order_id)
@@ -334,7 +358,8 @@ class ChatBotConversation:
             new_order_id = next((order_id for order_id in find_order_ids(user_message) if order_id != prior.order_id), None)
             new_address = llm_address if typed_in([user_message]) else None
             is_new_address = new_address is not None and normalized_address != normalize_address(prior.new_address)
-            if new_order_id is None and not is_new_address:
+            # With a mistyped order id, the new address may be meant for another order, so nothing is changed
+            if (new_order_id is None and not is_new_address) or self.invalid_order_ids:
                 updated_chat_bot_state.change_delivery_address = prior
                 updated_chat_bot_state.global_order_id = prior.order_id
                 if intent in updated_chat_bot_state.active_intents:
@@ -442,6 +467,7 @@ class ChatBotConversation:
             updated_chat_bot_state.active_intents.append(focus)
 
     def validate_and_correct(self, username, conversation_id, updated_chat_bot_state, user_message):
+        self.invalid_order_ids = () if find_order_ids(user_message) else tuple(find_invalid_order_ids(user_message))
         self._correct_focus_intent(updated_chat_bot_state)
         self._route_by_keywords(updated_chat_bot_state, user_message)
 
@@ -750,12 +776,28 @@ class ChatBotConversation:
         yield self.generate_message_complete(username=username,
                                              conversation_id=conversation_id)
 
+    def _invalid_order_id_blocks_flow(self):
+        # A mistyped order id gets "invalid" instead of a request for the order id or a repeat of an earlier result
+        focus = self.current_chat_bot_state.primary_focus_intent
+        if not self.invalid_order_ids or focus not in ORDER_ID_INTENTS:
+            return False
+        slots = getattr(self.current_chat_bot_state, CORRECTED_INTENTS[focus])
+        return slots.status != TaskStatus.CHECKING_WITH_BACKEND
+
     def _generate_flow_responses(self, username, conversation_id):
         if self.frustrated:
             yield self._send(username, conversation_id, "I'm really sorry for the trouble.")
             if self.current_chat_bot_state.primary_focus_intent is None:
                 yield self._send(username, conversation_id, "Could you please tell me more about the issue so I can help ?")
                 return
+        if self._invalid_order_id_blocks_flow():
+            message = invalid_order_id_message(self.invalid_order_ids)
+            address = self.current_chat_bot_state.change_delivery_address
+            if self.current_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS" and \
+                    address.status not in FINISHED_STATUSES and address.new_address is None:
+                message += " Please also share the new delivery address."
+            yield self._send(username, conversation_id, message)
+            return
         if self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
             for event in self._generate_promo_responses(username, conversation_id):
                 yield event

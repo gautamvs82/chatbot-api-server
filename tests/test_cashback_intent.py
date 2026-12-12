@@ -4,7 +4,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from chatbot.chatbot_conversation import ChatBotConversation, find_order_ids
+from chatbot.chatbot_conversation import ChatBotConversation, find_order_ids, invalid_order_id_message
 from chatbot.data_model import ChatBotState, TaskStatus
 
 INTENT = "CASHBACK_NOT_RECEIVED"
@@ -104,7 +104,7 @@ def test_malformed_order_id_is_rejected():
 
     messages = run_turn(conversation, llm_state(order_id="ORD-123"), "cashback for ORD-123 is missing")
 
-    assert "share the order id" in messages[0]
+    assert messages == [invalid_order_id_message(["ORD-123"])]
     conversation.get_cashback_details.assert_not_called()
 
 
