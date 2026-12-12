@@ -17,7 +17,7 @@ ADDRESS = "CHANGE_DELIVERY_ADDRESS"
 TRACK = "TRACK_DELIVERY_DELAY"
 VALID = "ORD-1000001"
 INVALID = "ORD-0000123313424124"
-NEW_ADDRESS = "12 MG Road, Pune"
+NEW_ADDRESS = "12 MG Road, Pune 411001"
 
 
 def make_conversation(prior=None, history=()):
@@ -132,8 +132,8 @@ def test_invalid_order_id_asks_for_the_address_too_when_it_is_missing():
 
 def test_invalid_order_id_never_changes_the_address_of_an_earlier_order():
     prior = {"primary_focus_intent": ADDRESS, "global_order_id": VALID,
-             "change_delivery_address": {"status": "COMPLETED", "order_id": VALID, "new_address": "1 Old Street, Goa"}}
-    conversation = make_conversation(prior, [("User", "Change %s to 1 Old Street, Goa" % VALID)])
+             "change_delivery_address": {"status": "COMPLETED", "order_id": VALID, "new_address": "1 Old Street, Goa 403002"}}
+    conversation = make_conversation(prior, [("User", "Change %s to 1 Old Street, Goa 403002" % VALID)])
 
     messages = run_turn(conversation, llm_state(ADDRESS, change_delivery_address={"new_address": NEW_ADDRESS}),
                         "Change ORD-12 to %s" % NEW_ADDRESS)

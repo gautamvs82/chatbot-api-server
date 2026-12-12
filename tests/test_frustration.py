@@ -168,12 +168,12 @@ def test_complaint_asking_for_another_flow_is_handled_normally():
 
     conversation.update_delivery_address = MagicMock(return_value=True)
 
-    messages = send(conversation, "That's too late, change the address to 12 MG Road, Pune")
+    messages = send(conversation, "That's too late, change the address to 12 MG Road, Pune 411001")
 
     conversation.base_llm.with_structured_output.assert_called_once()
     assert messages[0] == "I'm really sorry for the trouble."
     assert DELAY_APOLOGY not in messages
-    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="12 MG Road, Pune")
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="12 MG Road, Pune 411001")
 
 
 def test_complaint_with_no_flow_asks_what_went_wrong():

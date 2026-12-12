@@ -148,7 +148,7 @@ def test_new_flow_from_scratch_works_when_the_llm_fails():
 def test_fallback_never_changes_an_address_the_customer_did_not_type():
     saved = {"primary_focus_intent": "CHANGE_DELIVERY_ADDRESS", "active_intents": ["CHANGE_DELIVERY_ADDRESS"],
              "change_delivery_address": {"status": "CHECKING_WITH_BACKEND", "order_id": ORDER_ID,
-                                         "new_address": "22 Garden Lane, Nagpur"}}
+                                         "new_address": "22 Garden Lane, Nagpur 440001"}}
     conversation = make_conversation(ConnectionError("down"), saved_state=saved)
     conversation.update_delivery_address = MagicMock()
 

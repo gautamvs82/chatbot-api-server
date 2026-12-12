@@ -178,6 +178,10 @@ ADDRESS_INTRO_PATTERNS = (
 ADDRESS_TAIL_PATTERN = re.compile(
     r"(?:\s*[,.]?\s*(?:\b(?:and|for|of|with)\b\s+)?(?:\b(?:my|the|this)\b\s+)?\border(?:\s+id)?\b.*$)|"
     r"(?:\s*[,.]?\s*\b(?:please|thanks|thank you)\b.*$)", re.IGNORECASE)
+# What can come before an address but isn't part of it: "Sorry, it is X", "Ok, the correct address is X"
+ADDRESS_LEAD_PATTERN = re.compile(
+    r"^(?:(?:sorry|ok|okay|oh|yes|actually|right|so|please|here(?:'s| is)?|it(?:'s| is)|that(?:'s| is)|"
+    r"the (?:correct|right|new|full|complete) (?:one|address) is)\b[\s,.:;!-]*)+", re.IGNORECASE)
 # Words that show some text is about a flow rather than being an address
 NOT_ADDRESS_PATTERN = re.compile(r"\b(?:order|cash[\s-]?back|promo|code|coupon|wallet|delay|track)\b|\?", re.IGNORECASE)
 # Words that show a whole message is a request rather than only an address
@@ -198,11 +202,23 @@ def find_address(text, bare_allowed=False):
             not REQUEST_WORDS_PATTERN.search(text):
         candidates = [text]
     for candidate in candidates:
-        address = ADDRESS_TAIL_PATTERN.sub("", candidate).strip(" \t.,;:!-")
+        address = ADDRESS_LEAD_PATTERN.sub("", ADDRESS_TAIL_PATTERN.sub("", candidate).strip(" \t.,;:!-"))
         if len(address) >= 5 and re.search(r"[A-Za-z]", address) and re.search(r"\d|,", address) and \
                 not NOT_ADDRESS_PATTERN.search(address):
             return address
     return None
+
+
+# An Indian PIN code: 6 digits, not starting with 0, sometimes written as "360 003"
+PIN_CODE_PATTERN = re.compile(r"(?<!\d)[1-9]\d{2} ?\d{3}(?!\d)")
+INCOMPLETE_ADDRESS_MESSAGE = ("The address \"%s\" you provided doesn't look complete. Could you please share the full "
+                              "delivery address, with the house number, street, city and PIN code ?")
+
+
+def is_complete_address(address):
+    """True for an address the delivery can be changed to: it has letters and a PIN code, and isn't about a flow."""
+    return bool(address) and re.search(r"[A-Za-z]", address) is not None and \
+        PIN_CODE_PATTERN.search(address) is not None and not NOT_ADDRESS_PATTERN.search(address)
 
 
 def normalize_address(text):
@@ -219,6 +235,8 @@ class ChatBotConversation:
     frustrated = False
     # Mistyped order ids in the current message, when it has no valid one
     invalid_order_ids = ()
+    # An address the customer gave that is too incomplete to change the delivery to, e.g. "my office"
+    incomplete_address = None
     # Flows the customer asked for, earlier or in this message, so they may pick up again once the current one finishes
     resumable_intents = ()
     # False while resuming a flow that already asked for its order id, so it doesn't pick up one given for another flow
@@ -419,10 +437,17 @@ class ChatBotConversation:
         def typed_in(messages):
             return bool(normalized_address) and any(normalized_address in normalize_address(message) for message in messages)
 
+        def complete_or_none(address):
+            # The delivery is only changed to a complete address, wherever it came from. Others are reported back.
+            if address and not is_complete_address(address):
+                self.incomplete_address = address
+                return None
+            return address
+
         if prior.status in FINISHED_STATUSES and prior.order_id is not None:
             # Only details typed in this message start a new request. Anything else must not change the address again.
             new_order_id = next((order_id for order_id in find_order_ids(user_message) if order_id != prior.order_id), None)
-            new_address = llm_address if typed_in([user_message]) else self._find_address(user_message)
+            new_address = complete_or_none(llm_address if typed_in([user_message]) else self._find_address(user_message))
             is_new_address = new_address is not None and normalize_address(new_address) != normalize_address(prior.new_address)
             # With a mistyped order id, the new address may be meant for another order, so nothing is changed
             if (new_order_id is None and not is_new_address) or self.invalid_order_ids:
@@ -443,13 +468,14 @@ class ChatBotConversation:
             # An address in this message wins over one given earlier
             message_address = llm_address if typed_in([user_message]) else self._find_address(user_message)
             if message_address:
-                new_address = message_address
+                # A new address replaces an earlier one, even when it turns out to be incomplete
+                new_address = complete_or_none(message_address)
             elif typed_in(customer_messages):
-                new_address = llm_address
+                new_address = complete_or_none(llm_address)
             else:
                 normalized_prior = normalize_address(prior.new_address)
-                new_address = prior.new_address if normalized_prior and any(
-                    normalized_prior in normalize_address(message) for message in customer_messages) else None
+                new_address = complete_or_none(prior.new_address if normalized_prior and any(
+                    normalized_prior in normalize_address(message) for message in customer_messages) else None)
 
         updated_chat_bot_state.change_delivery_address = ChangeDeliveryAddressSlots(
             status=TaskStatus.CHECKING_WITH_BACKEND if order_id and new_address else TaskStatus.COLLECTING_SLOTS,
@@ -581,6 +607,7 @@ class ChatBotConversation:
         # aside ("before that, ..."), which would stop it from picking up again.
         updated_chat_bot_state.blocked_intents = list(self.current_chat_bot_state.blocked_intents)
         self.invalid_order_ids = () if find_order_ids(user_message) else tuple(find_invalid_order_ids(user_message))
+        self.incomplete_address = None
         self._correct_focus_intent(updated_chat_bot_state)
         self._route_by_keywords(updated_chat_bot_state, user_message)
 
@@ -792,6 +819,7 @@ class ChatBotConversation:
             state.primary_focus_intent = intent
             # Details for this flow come from earlier messages, never from the message that finished the last one
             self.invalid_order_ids = ()
+            self.incomplete_address = None
             # "Order X is late, change its address" is about one order, so the delay check reuses it. A flow that had
             # asked for its order id and was left waiting, e.g. a cashback question, may be about a different order
             # than the one just handled, so it asks again.
@@ -818,6 +846,13 @@ class ChatBotConversation:
     def _generate_address_responses(self, username, conversation_id):
         address = self.current_chat_bot_state.change_delivery_address
         intent = "CHANGE_DELIVERY_ADDRESS"
+
+        if self.incomplete_address:
+            message = INCOMPLETE_ADDRESS_MESSAGE % self.incomplete_address
+            if address.status not in FINISHED_STATUSES and address.order_id is None:
+                message += " Please also share the order id."
+            yield self._send(username, conversation_id, message)
+            return
 
         if address.status in FINISHED_STATUSES:
             if address.status == TaskStatus.COMPLETED:

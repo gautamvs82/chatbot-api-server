@@ -10,7 +10,7 @@ from chatbot.data_model import ChatBotState, TaskStatus
 INTENT = "CHANGE_DELIVERY_ADDRESS"
 ORDER_ID = "ORD-1000001"
 OTHER_ORDER_ID = "ORD-2000002"
-ADDRESS = "12 MG Road, Pune"
+ADDRESS = "12 MG Road, Pune 411001"
 
 
 @pytest.fixture(autouse=True)
@@ -251,7 +251,7 @@ def test_address_formatting_differences_are_accepted():
     conversation = make_conversation()
 
     run_turn(conversation, llm_state(order_id=ORDER_ID, new_address=ADDRESS),
-             "Change %s to 12 mg road pune" % ORDER_ID)
+             "Change %s to 12 mg road pune 411001" % ORDER_ID)
 
     conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address=ADDRESS)
 
@@ -315,9 +315,9 @@ def test_new_address_the_llm_missed_is_still_used():
     conversation = make_conversation(finished_prior())
 
     run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address=ADDRESS),
-             "Please update the address to 7 Lake View, Goa")
+             "Please update the address to 7 Lake View, Goa 403001")
 
-    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="7 Lake View, Goa")
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="7 Lake View, Goa 403001")
 
 
 def test_completed_follow_up_explains_how_to_change_it_again():
@@ -352,10 +352,10 @@ def test_follow_up_after_a_failure_explains_it(eligible, expected):
 def test_new_address_after_a_finished_request_starts_a_new_update():
     conversation = make_conversation(finished_prior())
 
-    run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address="7 Lake View, Goa"),
-             "Actually change it to 7 Lake View, Goa")
+    run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address="7 Lake View, Goa 403001"),
+             "Actually change it to 7 Lake View, Goa 403001")
 
-    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="7 Lake View, Goa")
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="7 Lake View, Goa 403001")
 
 
 def test_new_order_after_a_finished_request_asks_for_its_address():

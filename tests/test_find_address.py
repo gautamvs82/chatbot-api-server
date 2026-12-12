@@ -4,7 +4,13 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from chatbot.chatbot_conversation import RESUME_MESSAGES, ChatBotConversation, find_address
+from chatbot.chatbot_conversation import (
+    INCOMPLETE_ADDRESS_MESSAGE,
+    RESUME_MESSAGES,
+    ChatBotConversation,
+    find_address,
+    is_complete_address,
+)
 from chatbot.data_model import ChatBotState
 
 ADDRESS = "CHANGE_DELIVERY_ADDRESS"
@@ -25,11 +31,14 @@ def no_sleep(monkeypatch):
     ("The new address is Satyam Park, Rajkot 360003", False, SECOND_ADDRESS),
     ("Order id is ORD-5555567 and address is Cannaught Palace, Delhi - 100001", False, FIRST_ADDRESS),
     ("Address is Cannaught Palace, Delhi - 100001 and the order id is ORD-5555567", False, FIRST_ADDRESS),
-    ("New address: 12 MG Road, Pune", False, "12 MG Road, Pune"),
-    ("Please change it to 7 Lake View, Goa", False, "7 Lake View, Goa"),
+    ("New address: 12 MG Road, Pune 411001", False, "12 MG Road, Pune 411001"),
+    ("Please change it to 7 Lake View, Goa 403001", False, "7 Lake View, Goa 403001"),
     ("Deliver ORD-5555567 to 44 Station Road, Kochi instead", False, "44 Station Road, Kochi instead"),
-    ("Update the address to 12 MG Road, Pune for order ORD-5555567 please", False, "12 MG Road, Pune"),
+    ("Update the address to 12 MG Road, Pune 411001 for order ORD-5555567 please", False, "12 MG Road, Pune 411001"),
     ("Satyam Park, Rajkot 360003", True, SECOND_ADDRESS),
+    ("Sorry, it is Satyam Park, Rajkot 360003", True, SECOND_ADDRESS),
+    ("Ok, the correct address is Satyam Park, Rajkot 360003", False, SECOND_ADDRESS),
+    ("Here it is: Satyam Park, Rajkot 360003", True, SECOND_ADDRESS),
     ("Satyam Park, Rajkot 360003", False, None),
     ("Could you please change the delivery address for my last order ?", False, None),
     ("My address is wrong", False, None),
@@ -126,3 +135,82 @@ def test_address_is_read_when_the_llm_misses_it_in_a_new_request():
              "Order id is %s and address is %s" % (ORDER_ID, FIRST_ADDRESS))
 
     conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address=FIRST_ADDRESS)
+
+
+
+@pytest.mark.parametrize("address,expected", [
+    ("Satyam Park, Rajkot 360003", True),
+    ("Cannaught Palace, Delhi - 100001", True),
+    ("12 MG Road, Pune 411 001", True),
+    ("Flat 4B, Sea View Apartments, Marine Drive, Mumbai 400020", True),
+    ("12 MG Road, Pune", False),
+    ("my office", False),
+    ("asdf", False),
+    ("Pune 41100", False),
+    ("Pune 011001", False),
+    ("Call me on 9876543210", False),
+    ("Order 411001", False),
+    ("411001", False),
+    ("", False),
+    (None, False),
+])
+def test_is_complete_address(address, expected):
+    assert is_complete_address(address) is expected
+
+
+COLLECTING_ADDRESS = {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS],
+                      "change_delivery_address": {"status": "COLLECTING_SLOTS"}}
+ASKED_FOR_ADDRESS = [("User", "I want to change the delivery address of my order"),
+                     ("System", "Could you please share order id and delivery address ?")]
+
+
+@pytest.mark.parametrize("llm_address", ["my office", None], ids=["llm-extracts-it", "llm-misses-it"])
+def test_address_without_a_pin_code_is_reported_and_not_used(llm_address):
+    conversation = make_conversation(COLLECTING_ADDRESS, ASKED_FOR_ADDRESS)
+    typed = "my office" if llm_address else "12 MG Road, Pune"
+
+    messages = run_turn(conversation, {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS],
+                                       "change_delivery_address": {"order_id": ORDER_ID, "new_address": llm_address}},
+                        "Order id is %s and address is %s" % (ORDER_ID, typed))
+
+    assert messages == [INCOMPLETE_ADDRESS_MESSAGE % typed]
+    conversation.update_delivery_address.assert_not_called()
+    address = conversation.current_chat_bot_state.change_delivery_address
+    assert address.status == "COLLECTING_SLOTS"
+    assert address.order_id == ORDER_ID and address.new_address is None
+
+
+def test_incomplete_address_without_an_order_id_asks_for_both():
+    conversation = make_conversation(COLLECTING_ADDRESS, ASKED_FOR_ADDRESS)
+
+    messages = run_turn(conversation, {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS],
+                                       "change_delivery_address": {"new_address": "my office"}},
+                        "The address is my office")
+
+    assert messages == [INCOMPLETE_ADDRESS_MESSAGE % "my office" + " Please also share the order id."]
+
+
+def test_complete_address_after_an_incomplete_one_is_used():
+    conversation = make_conversation(COLLECTING_ADDRESS, ASKED_FOR_ADDRESS)
+    run_turn(conversation, {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS],
+                            "change_delivery_address": {"order_id": ORDER_ID, "new_address": "my office"}},
+             "Order id is %s and address is my office" % ORDER_ID)
+
+    messages = run_turn(conversation, {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS],
+                                       "change_delivery_address": {"order_id": ORDER_ID, "new_address": "my office"}},
+                        "Sorry, it is %s" % SECOND_ADDRESS)
+
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address=SECOND_ADDRESS)
+    assert messages[-1] == "Your address has been updated."
+
+
+def test_incomplete_second_address_after_a_finished_change_is_reported():
+    prior = {"primary_focus_intent": ADDRESS, "global_order_id": ORDER_ID, "change_delivery_address": FINISHED_ADDRESS}
+    conversation = make_conversation(prior, HISTORY)
+
+    messages = run_turn(conversation, {"primary_focus_intent": ADDRESS, "change_delivery_address": FINISHED_ADDRESS},
+                        "The new address is 12 MG Road, Pune")
+
+    assert messages == [INCOMPLETE_ADDRESS_MESSAGE % "12 MG Road, Pune"]
+    conversation.update_delivery_address.assert_not_called()
+    assert conversation.current_chat_bot_state.change_delivery_address.new_address == FIRST_ADDRESS

@@ -54,7 +54,7 @@ def route(llm_focus, user_message, prior_focus=None, prior_slots=None, llm_slots
     ("Thanks", []),
     ("Okay, when will it come?", []),
     ("It is ORD-1234567", []),
-    ("Actually change it to 7 Lake View, Goa", []),
+    ("Actually change it to 7 Lake View, Goa 403001", []),
     ("5 Late Road, Goa", []),
     ("Chocolate cake", []),
     ("I'm a promoter", []),
@@ -67,7 +67,7 @@ def test_find_mentioned_intents(text, expected):
 
 # --- The misrouting seen with the real model ---
 
-@pytest.mark.parametrize("message", ["Thanks", "Okay", "Actually change it to 7 Lake View, Goa"])
+@pytest.mark.parametrize("message", ["Thanks", "Okay", "Actually change it to 7 Lake View, Goa 403001"])
 def test_message_mentioning_no_flow_cannot_move_address_to_promo(message):
     state = route(PROMO, message, prior_focus=ADDRESS)
 
@@ -165,7 +165,7 @@ def test_intent_active_before_the_turn_stays_active_when_rejected():
 
 
 def test_finished_address_change_is_not_repeated_after_a_rejected_route():
-    finished = {"status": "COMPLETED", "order_id": ORDER_ID, "new_address": "12 MG Road, Pune"}
+    finished = {"status": "COMPLETED", "order_id": ORDER_ID, "new_address": "12 MG Road, Pune 411001"}
 
     state = route(PROMO, "Thanks", prior_focus=ADDRESS, prior_slots={"change_delivery_address": finished},
                   llm_slots={"change_delivery_address": {"status": "CHECKING_WITH_BACKEND", "order_id": ORDER_ID}})
