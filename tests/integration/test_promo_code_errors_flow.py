@@ -72,3 +72,14 @@ def test_unknown_promo_code_is_reported_as_invalid(chat):
     result = "Your code FAKE99 is not a valid promo code. Please check the code and try again."
     assert replies == ["I'm checking with the backend ...", result]
     assert_promo_check_finished(chat.state(), "FAKE99", result)
+
+
+def test_cart_value_below_the_minimum_says_how_much_more_to_add(chat, promo_backend):
+    promo_backend(expiry_date="2099-12-31", minimum_cart_value=1500, cart_value=1200)
+    ask_about_a_promo_code_error(chat)
+
+    replies = chat.send("The promo code is WINTER10")
+
+    result = "Your cart value is lower than the promo code policy. Please add 300 rupees worth of more items."
+    assert replies == ["I'm checking with the backend ...", result]
+    assert_promo_check_finished(chat.state(), "WINTER10", result)
