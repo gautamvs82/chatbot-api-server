@@ -2,7 +2,8 @@
 
 Run whole conversations through the HTTP API with the real Ollama model and PostgreSQL database. The backends are the
 mocks in ChatBotConversation: every address change succeeds, every order is delayed by bad weather until 2026-12-20,
-and every cashback of 150 rupees is pending until 2026-12-20. Run with: uv run pytest -m integration
+and every cashback of 150 rupees is pending until 2026-12-20. The promo code test sets its own promo policy, as the
+mock's depends on today's date. Run with: uv run pytest -m integration
 """
 import pytest
 
@@ -86,3 +87,22 @@ def test_cashback_question_picks_up_again_after_the_address_change(chat, cashbac
     ]
     assert cashback_lookups == ["ORD-0000123"]
 
+
+def test_promo_code_question_picks_up_again_after_the_address_change(chat, promo_backend):
+    # The conversation from the bug report
+    promo_backend(expiry_date="2099-12-31")
+    replies = chat.send("Hi, I'm getting promo code errors")
+    assert replies == ["Could you please share the promo code ?"]
+
+    replies = change_the_address_first(chat)
+
+    assert replies == ADDRESS_UPDATED + ["Now, let's look at your promo code issue.",
+                                         "Could you please share the promo code ?"]
+    state = chat.state()
+    assert state["primary_focus_intent"] == "PROMO_CODE_ERRORS"
+    assert state["promo_code_errors"]["status"] == "COLLECTING_SLOTS"
+
+    replies = chat.send("It is SUMMER20")
+
+    assert replies == ["I'm checking with the backend ...", "Your code SUMMER20 is valid and can be applied to your cart"]
+    assert chat.state()["promo_code_errors"]["status"] == "COMPLETED"

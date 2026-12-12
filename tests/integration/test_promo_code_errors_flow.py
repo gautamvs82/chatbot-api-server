@@ -5,24 +5,7 @@ uv run pytest -m integration
 """
 import pytest
 
-from chatbot.chatbot_conversation import ChatBotConversation
-
 pytestmark = pytest.mark.integration
-
-
-@pytest.fixture
-def promo_backend(monkeypatch):
-    """Sets the promo code policy and cart value the backend reports.
-
-    The mock backend in ChatBotConversation has a fixed expiry date of 2026-12-31, which is checked against today's
-    date, so whether a code counts as expired would depend on the day the tests run. Each test sets its own instead.
-    """
-    def set_backend(expiry_date, minimum_cart_value=1000, cart_value=1200):
-        monkeypatch.setattr(ChatBotConversation, "get_promo_code_policy", lambda self, promo_code: {
-            "promo_code": promo_code, "expiry_date": expiry_date, "minimum_cart_value": minimum_cart_value})
-        monkeypatch.setattr(ChatBotConversation, "get_cart_value", lambda self: cart_value)
-
-    return set_backend
 
 
 def ask_about_a_promo_code_error(chat):
