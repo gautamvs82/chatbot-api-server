@@ -3,6 +3,8 @@
 Run whole conversations through the HTTP API with the real Ollama model and PostgreSQL database. Run with:
 uv run pytest -m integration
 """
+import re
+
 import pytest
 
 from chatbot.chatbot_conversation import ChatBotConversation, normalize_address
@@ -95,3 +97,29 @@ def test_failed_update_is_reported(chat, address_backend):
                        "Your address update encountered an error. Backend team is looking into it..."]
     assert len(updates) == 1 and updates[0][0] == ORDER_ID
     assert_address_change_finished(chat.state(), "FAILED", eligible=True)
+
+
+def test_address_without_a_pin_code_is_reported_and_the_complete_one_is_used(chat, address_backend):
+    updates = address_backend()
+    ask_to_change_the_address(chat)
+
+    replies = chat.send("Order id is %s and address is 12 MG Road, Pune" % ORDER_ID)
+
+    assert len(replies) == 1
+    match = re.fullmatch(r'The address "(.+)" you provided doesn\'t look complete\. Could you please share the full '
+                         r'delivery address, with the house number, street, city and PIN code \?', replies[0])
+    assert match, replies[0]
+    # The LLM may format the quoted address slightly differently from what the customer typed
+    assert normalize_address(match.group(1)) == normalize_address("12 MG Road, Pune")
+    assert updates == []
+    address = chat.state()["change_delivery_address"]
+    assert address["status"] == "COLLECTING_SLOTS"
+    assert address["order_id"] == ORDER_ID
+    assert address["new_address"] is None
+
+    replies = chat.send("Sorry, it is %s" % NEW_ADDRESS)
+
+    assert replies == [CHECKING, ELIGIBLE, UPDATING, "Your address has been updated."]
+    assert len(updates) == 1 and updates[0][0] == ORDER_ID
+    assert normalize_address(updates[0][1]) == normalize_address(NEW_ADDRESS)
+    assert_address_change_finished(chat.state(), "COMPLETED", eligible=True)
