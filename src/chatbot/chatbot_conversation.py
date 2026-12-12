@@ -31,6 +31,19 @@ CORRECTED_INTENTS = {
     "CASHBACK_NOT_RECEIVED": "cashback_not_received",
     "PROMO_CODE_ERRORS": "promo_code_errors",
 }
+# Part of each flow's question for its order id, to tell whether a flow already asked for one
+ORDER_ID_QUESTIONS = {
+    "TRACK_DELIVERY_DELAY": "share the order id for the delivery you're asking about",
+    "CASHBACK_NOT_RECEIVED": "share the order id for which you haven't received the cashback",
+    "CHANGE_DELIVERY_ADDRESS": "Could you please share order id",
+}
+# Said before a flow the customer left unfinished picks up again, e.g. after "before that, update my address"
+RESUME_MESSAGES = {
+    "PROMO_CODE_ERRORS": "Now, let's look at your promo code issue.",
+    "CASHBACK_NOT_RECEIVED": "Now, let's look at your missing cashback.",
+    "CHANGE_DELIVERY_ADDRESS": "Now, let's look at your address change.",
+    "TRACK_DELIVERY_DELAY": "Now, let's look at your delivery delay.",
+}
 # Words that show a message is about a flow. The LLM can only move a conversation to a flow the message mentions.
 # Listed in priority order for messages that mention several flows, with address changes first as in the prompt.
 INTENT_KEYWORDS = {
@@ -170,6 +183,10 @@ class ChatBotConversation:
     frustrated = False
     # Mistyped order ids in the current message, when it has no valid one
     invalid_order_ids = ()
+    # Flows the customer asked for, earlier or in this message, so they may pick up again once the current one finishes
+    resumable_intents = ()
+    # False while resuming a flow that already asked for its order id, so it doesn't pick up one given for another flow
+    use_shared_order_id = True
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
@@ -315,6 +332,9 @@ class ChatBotConversation:
         customer_order_ids = {order_id for message in self._customer_messages() for order_id in find_order_ids(message)}
         candidates = (slot_order_id, updated_chat_bot_state.global_order_id, prior_order_id,
                       self.current_chat_bot_state.global_order_id)
+        if not self.use_shared_order_id:
+            # Only the flow's own order id: the shared one may belong to a different request
+            candidates = (slot_order_id, prior_order_id)
         return next(iter(find_order_ids(user_message)), None) or \
             next((candidate for candidate in candidates if candidate in customer_order_ids), None)
 
@@ -476,10 +496,36 @@ class ChatBotConversation:
         if focus not in updated_chat_bot_state.active_intents:
             updated_chat_bot_state.active_intents.append(focus)
 
+    def _correct_intent_state(self, updated_chat_bot_state, intent, user_message):
+        if intent == "PROMO_CODE_ERRORS":
+            self._correct_promo_state(updated_chat_bot_state, user_message)
+        elif intent == "CHANGE_DELIVERY_ADDRESS":
+            self._correct_address_state(updated_chat_bot_state, user_message)
+        elif intent in ("CASHBACK_NOT_RECEIVED", "TRACK_DELIVERY_DELAY"):
+            self._correct_order_lookup_state(updated_chat_bot_state, intent, user_message)
+
+    def _keep_unfinished_intents(self, updated_chat_bot_state, user_message):
+        # "But, before that, update my address" moves the focus, and the flow left unfinished must not be forgotten,
+        # even if the LLM drops it from active_intents
+        previous_state = self.current_chat_bot_state
+        # Every keyword match counts here, including the delay one that routing drops next to cashback
+        mentioned = tuple(intent for intent, pattern in INTENT_KEYWORDS.items() if pattern.search(user_message or ""))
+        self.resumable_intents = tuple(previous_state.active_intents) + mentioned
+        for intent in previous_state.active_intents:
+            slot_name = CORRECTED_INTENTS.get(intent)
+            if slot_name is None or intent in updated_chat_bot_state.active_intents or \
+                    intent in updated_chat_bot_state.blocked_intents:
+                continue
+            prior = type(getattr(ChatBotState(), slot_name)).model_validate(getattr(previous_state, slot_name))
+            if prior.status not in FINISHED_STATUSES:
+                updated_chat_bot_state.active_intents.append(intent)
+
     def validate_and_correct(self, username, conversation_id, updated_chat_bot_state, user_message):
         self.invalid_order_ids = () if find_order_ids(user_message) else tuple(find_invalid_order_ids(user_message))
         self._correct_focus_intent(updated_chat_bot_state)
         self._route_by_keywords(updated_chat_bot_state, user_message)
+
+        self._keep_unfinished_intents(updated_chat_bot_state, user_message)
 
         # A finished task can't be reopened, or marked finished, by a turn about something else
         for intent, slot_name in CORRECTED_INTENTS.items():
@@ -489,16 +535,7 @@ class ChatBotConversation:
                 if prior.status in FINISHED_STATUSES or slots.status in FINISHED_STATUSES:
                     setattr(updated_chat_bot_state, slot_name, prior)
 
-        if updated_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
-            self._correct_promo_state(updated_chat_bot_state, user_message)
-        elif updated_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS":
-            self._correct_address_state(updated_chat_bot_state, user_message)
-        elif updated_chat_bot_state.primary_focus_intent == "CASHBACK_NOT_RECEIVED":
-            self._correct_order_lookup_state(updated_chat_bot_state, "CASHBACK_NOT_RECEIVED", user_message)
-        elif updated_chat_bot_state.primary_focus_intent == "TRACK_DELIVERY_DELAY":
-            self._correct_order_lookup_state(updated_chat_bot_state, "TRACK_DELIVERY_DELAY", user_message)
-        else:
-            pass
+        self._correct_intent_state(updated_chat_bot_state, updated_chat_bot_state.primary_focus_intent, user_message)
         self.current_chat_bot_state = updated_chat_bot_state
         if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
             print("Failed to update conversation state.")
@@ -657,16 +694,56 @@ class ChatBotConversation:
         self._save_state(username, conversation_id)
         yield self._send(username, conversation_id, self._delivery_delay_summary(delay))
 
-    def _generate_pending_delay_responses(self, username, conversation_id):
-        # "Order X is late, change the address to Y": the address change goes first, then the delay gets answered
+    def _next_unfinished_intent(self):
+        # A flow the customer asked for, earlier or alongside the current one, that hasn't finished yet. The LLM's
+        # active_intents alone isn't enough, as it can list a flow nobody asked for.
         state = self.current_chat_bot_state
-        if "TRACK_DELIVERY_DELAY" not in state.active_intents or state.change_delivery_address.status not in FINISHED_STATUSES:
-            return
-        state.primary_focus_intent = "TRACK_DELIVERY_DELAY"
-        self._correct_order_lookup_state(state, "TRACK_DELIVERY_DELAY", "")
-        self._save_state(username, conversation_id)
-        for event in self._generate_delivery_delay_responses(username, conversation_id):
-            yield event
+        for intent in state.active_intents:
+            slot_name = CORRECTED_INTENTS.get(intent)
+            if slot_name is None or intent == state.primary_focus_intent or intent in state.blocked_intents or \
+                    intent not in self.resumable_intents:
+                continue
+            slots = type(getattr(ChatBotState(), slot_name)).model_validate(getattr(state, slot_name))
+            if slots.status not in FINISHED_STATUSES:
+                return intent
+        return None
+
+    def _generate_resumed_responses(self, username, conversation_id):
+        # Once the current flow finishes, the next unfinished one picks up again: "Order X is late, change the address
+        # to Y" gets the delay answered after the address change, and "before that, update my address" during a promo
+        # code flow asks for the promo code again afterwards
+        state = self.current_chat_bot_state
+        resumed = set()
+        while self._focus_slots().status in FINISHED_STATUSES:
+            intent = self._next_unfinished_intent()
+            if intent is None or intent in resumed:
+                return
+            resumed.add(intent)
+            state.primary_focus_intent = intent
+            # Details for this flow come from earlier messages, never from the message that finished the last one
+            self.invalid_order_ids = ()
+            # "Order X is late, change its address" is about one order, so the delay check reuses it. A flow that had
+            # asked for its order id and was left waiting, e.g. a cashback question, may be about a different order
+            # than the one just handled, so it asks again.
+            self.use_shared_order_id = not self._asked_for_order_id(intent)
+            try:
+                self._correct_intent_state(state, intent, "")
+            finally:
+                self.use_shared_order_id = True
+            self._save_state(username, conversation_id)
+            yield self._send(username, conversation_id, RESUME_MESSAGES[intent])
+            for event in self._generate_intent_responses(username, conversation_id, intent):
+                yield event
+
+    def _asked_for_order_id(self, intent):
+        question = ORDER_ID_QUESTIONS.get(intent)
+        return question is not None and any(sender == "System" and question in message
+                                            for sender, message in self.conversation_history)
+
+    def _focus_slots(self):
+        state = self.current_chat_bot_state
+        slot_name = CORRECTED_INTENTS[state.primary_focus_intent]
+        return type(getattr(ChatBotState(), slot_name)).model_validate(getattr(state, slot_name))
 
     def _generate_address_responses(self, username, conversation_id):
         address = self.current_chat_bot_state.change_delivery_address
@@ -808,22 +885,25 @@ class ChatBotConversation:
                 message += " Please also share the new delivery address."
             yield self._send(username, conversation_id, message)
             return
-        if self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
-            for event in self._generate_promo_responses(username, conversation_id):
+        focus = self.current_chat_bot_state.primary_focus_intent
+        if focus not in CORRECTED_INTENTS:
+            return
+        already_finished = self._focus_slots().status in FINISHED_STATUSES
+        for event in self._generate_intent_responses(username, conversation_id, focus):
+            yield event
+        # Only when the flow finishes in this turn: a follow-up such as "Thanks" on a finished flow doesn't restart others
+        if not already_finished:
+            for event in self._generate_resumed_responses(username, conversation_id):
                 yield event
-        elif self.current_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS":
-            already_finished = self.current_chat_bot_state.change_delivery_address.status in FINISHED_STATUSES
-            for event in self._generate_address_responses(username, conversation_id):
-                yield event
-            if not already_finished:
-                for event in self._generate_pending_delay_responses(username, conversation_id):
-                    yield event
-        elif self.current_chat_bot_state.primary_focus_intent == "TRACK_DELIVERY_DELAY":
-            for event in self._generate_delivery_delay_responses(username, conversation_id):
-                yield event
-        elif self.current_chat_bot_state.primary_focus_intent == "CASHBACK_NOT_RECEIVED":
-            for event in self._generate_cashback_responses(username, conversation_id):
-                yield event
+
+    def _generate_intent_responses(self, username, conversation_id, intent):
+        if intent == "PROMO_CODE_ERRORS":
+            return self._generate_promo_responses(username, conversation_id)
+        if intent == "CHANGE_DELIVERY_ADDRESS":
+            return self._generate_address_responses(username, conversation_id)
+        if intent == "TRACK_DELIVERY_DELAY":
+            return self._generate_delivery_delay_responses(username, conversation_id)
+        return self._generate_cashback_responses(username, conversation_id)
 
     def update(self, username, conversation_id, message, message_id, sent_at):
         initial_data = self.relational_database.get_chat_bot_state(username=username,
