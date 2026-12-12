@@ -15,6 +15,7 @@ ORDER_ID = "ORD-1000001"
 OTHER_ORDER_ID = "ORD-2000002"
 NEW_ADDRESS = "12 MG Road, Pune"
 ASK_PROMO = "Could you please share the promo code ?"
+ASK_TRACK_ORDER = "Could you please share the order id for the delivery you're asking about ? It looks like ORD-1234567."
 ASK_CASHBACK_ORDER = ("Could you please share the order id for which you haven't received the cashback ? "
                       "It looks like ORD-1234567.")
 
@@ -122,15 +123,51 @@ def test_waiting_cashback_question_asks_for_its_own_order_id():
     assert messages[-2:] == [RESUME_MESSAGES[CASHBACK], ASK_CASHBACK_ORDER]
 
 
-def test_waiting_cashback_question_reuses_an_order_id_given_for_it():
-    prior = {"primary_focus_intent": CASHBACK, "active_intents": [CASHBACK],
-             "cashback_not_received": {"status": "COLLECTING_SLOTS"}}
-    conversation = make_conversation(prior, [("User", "My cashback for %s is missing" % ORDER_ID)])
+def test_waiting_delay_check_asks_for_its_order_id_instead_of_reusing_the_address_one():
+    # The conversation from the bug report: the LLM copies the address change's order id into the waiting delay flow
+    prior = {"primary_focus_intent": ADDRESS, "active_intents": [TRACK, ADDRESS],
+             "track_delivery_delay": {"status": "COLLECTING_SLOTS"},
+             "change_delivery_address": {"status": "COLLECTING_SLOTS"}}
+    history = [("User", "Hi, I want to track the delay for my order"),
+               ("System", ASK_TRACK_ORDER),
+               ("User", "But, before that, could you please update the address for my last order ?"),
+               ("System", "Could you please share order id and delivery address ?")]
+    conversation = make_conversation(prior, history)
+    address = "Satyam Park, Rajkot, 360003"
 
-    run_turn(conversation, llm_state(TRACK, [CASHBACK, TRACK], cashback_not_received={"order_id": ORDER_ID}),
-             "Before that, where is %s?" % OTHER_ORDER_ID)
+    messages = run_turn(conversation, llm_state(ADDRESS, [TRACK, ADDRESS], global_order_id=ORDER_ID,
+                                                track_delivery_delay={"status": "CHECKING_WITH_BACKEND", "order_id": ORDER_ID},
+                                                change_delivery_address={"order_id": ORDER_ID, "new_address": address}),
+                        "Order id is %s and the address is %s" % (ORDER_ID, address))
 
-    conversation.get_cashback_details.assert_called_once_with(ORDER_ID)
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address=address)
+    conversation.get_delivery_delay_details.assert_not_called()
+    assert messages[-3:] == ["Your address has been updated.", RESUME_MESSAGES[TRACK], ASK_TRACK_ORDER]
+    state = conversation.current_chat_bot_state
+    assert state.primary_focus_intent == TRACK
+    assert state.track_delivery_delay.status == TaskStatus.COLLECTING_SLOTS
+    assert state.track_delivery_delay.order_id is None
+
+    # The customer then gives the delay's order id
+    messages = run_turn(conversation, llm_state(TRACK, [TRACK]), "It is %s" % OTHER_ORDER_ID)
+
+    conversation.get_delivery_delay_details.assert_called_once_with(OTHER_ORDER_ID)
+
+
+def test_waiting_address_change_keeps_its_own_order_id():
+    prior = {"primary_focus_intent": ADDRESS, "active_intents": [ADDRESS], "global_order_id": ORDER_ID,
+             "change_delivery_address": {"status": "COLLECTING_SLOTS", "order_id": ORDER_ID}}
+    history = [("User", "Change the address of my order"), ("System", "Could you please share order id and delivery address ?"),
+               ("User", "It is %s" % ORDER_ID), ("System", "Could you please share delivery address ?")]
+    conversation = make_conversation(prior, history)
+
+    messages = run_turn(conversation, llm_state(TRACK, [ADDRESS, TRACK], global_order_id=OTHER_ORDER_ID,
+                                                change_delivery_address={"order_id": OTHER_ORDER_ID}),
+                        "Before that, where is %s?" % OTHER_ORDER_ID)
+
+    conversation.get_delivery_delay_details.assert_called_once_with(OTHER_ORDER_ID)
+    assert messages[-2:] == [RESUME_MESSAGES[ADDRESS], "Could you please share delivery address ?"]
+    assert conversation.current_chat_bot_state.change_delivery_address.order_id == ORDER_ID
 
 
 def test_several_waiting_flows_pick_up_one_after_another():

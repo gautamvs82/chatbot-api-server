@@ -527,12 +527,14 @@ class ChatBotConversation:
 
         self._keep_unfinished_intents(updated_chat_bot_state, user_message)
 
-        # A finished task can't be reopened, or marked finished, by a turn about something else
+        # A finished task can't be reopened, or marked finished, by a turn about something else. A flow left waiting
+        # keeps its details as they were too: the LLM tends to copy an order id given for another flow into it.
+        waiting_intents = self.current_chat_bot_state.active_intents
         for intent, slot_name in CORRECTED_INTENTS.items():
             if updated_chat_bot_state.primary_focus_intent != intent:
                 slots = getattr(updated_chat_bot_state, slot_name)
                 prior = type(slots).model_validate(getattr(self.current_chat_bot_state, slot_name))
-                if prior.status in FINISHED_STATUSES or slots.status in FINISHED_STATUSES:
+                if prior.status in FINISHED_STATUSES or slots.status in FINISHED_STATUSES or intent in waiting_intents:
                     setattr(updated_chat_bot_state, slot_name, prior)
 
         self._correct_intent_state(updated_chat_bot_state, updated_chat_bot_state.primary_focus_intent, user_message)
