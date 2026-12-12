@@ -970,8 +970,9 @@ class ChatBotConversation:
     def update(self, username, conversation_id, message, message_id, sent_at):
         initial_data = self.relational_database.get_chat_bot_state(username=username,
                                                                        conversation_id=conversation_id)
-        chat_bot_state = ChatBotState()
-        self.current_chat_bot_state = chat_bot_state.model_copy(update=initial_data, deep=True)
+        # Validating turns the saved flows' details back into their models. model_copy(update=...) left them as plain
+        # dicts, which Pydantic warned about whenever the state was serialized.
+        self.current_chat_bot_state = ChatBotState.model_validate(initial_data or {})
         self.conversation_history = self.relational_database.get_message_history(username=username,
                                                                                  conversation_id=conversation_id)
         self.frustrated = is_frustrated(message)
