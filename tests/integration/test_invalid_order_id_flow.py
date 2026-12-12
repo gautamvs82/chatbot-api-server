@@ -6,26 +6,10 @@ invalid order id the same way. Run with: uv run pytest -m integration
 """
 import pytest
 
-from chatbot.chatbot_conversation import ChatBotConversation
-
 pytestmark = pytest.mark.integration
 
 INVALID_ORDER_ID = "ORD-0000123313424124"
 VALID_ORDER_ID = "ORD-0000123"
-
-
-@pytest.fixture
-def cashback_lookups(monkeypatch):
-    """Records the order ids the bot looks up, while the mock backend still answers as usual."""
-    lookups = []
-    mock_lookup = ChatBotConversation.get_cashback_details
-
-    def get_cashback_details(self, order_id):
-        lookups.append(order_id)
-        return mock_lookup(self, order_id)
-
-    monkeypatch.setattr(ChatBotConversation, "get_cashback_details", get_cashback_details)
-    return lookups
 
 
 def test_invalid_order_id_is_reported_and_the_corrected_one_is_checked(chat, cashback_lookups):

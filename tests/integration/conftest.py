@@ -90,3 +90,29 @@ def chat(client):
     session = ChatSession(client)
     yield session
     session.close()
+
+
+def _record_lookups(monkeypatch, method_name):
+    """Records the order ids passed to a mock backend method, while the mock still answers as usual."""
+    from chatbot.chatbot_conversation import ChatBotConversation
+    lookups = []
+    mock_lookup = getattr(ChatBotConversation, method_name)
+
+    def recording_lookup(self, order_id):
+        lookups.append(order_id)
+        return mock_lookup(self, order_id)
+
+    monkeypatch.setattr(ChatBotConversation, method_name, recording_lookup)
+    return lookups
+
+
+@pytest.fixture
+def cashback_lookups(monkeypatch):
+    """The order ids the bot looked up cashback details for."""
+    return _record_lookups(monkeypatch, "get_cashback_details")
+
+
+@pytest.fixture
+def delivery_lookups(monkeypatch):
+    """The order ids the bot looked up delivery details for."""
+    return _record_lookups(monkeypatch, "get_delivery_delay_details")
