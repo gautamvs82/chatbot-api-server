@@ -246,3 +246,27 @@ def test_finished_flow_is_not_added_back_to_active_intents():
     conversation.get_cashback_details.assert_called_once_with(ORDER_ID)
     assert conversation.current_chat_bot_state.active_intents == []
 
+
+def test_flow_the_llm_marks_blocked_still_picks_up_again():
+    # The conversation from the bug report: the LLM put the cashback flow in blocked_intents after "before that"
+    conversation = make_conversation()
+    run_turn(conversation, llm_state(CASHBACK, [CASHBACK]), "I have not received the cashback for one of my orders")
+    run_turn(conversation, llm_state(ADDRESS, [CASHBACK, ADDRESS], blocked_intents=[CASHBACK]),
+             "Before that, could you please change the delivery address for my last order ?")
+    assert conversation.current_chat_bot_state.blocked_intents == []
+
+    address = "Cannaught Palace, Delhi - 100003"
+    messages = run_turn(conversation, llm_state(ADDRESS, [CASHBACK, ADDRESS], blocked_intents=[CASHBACK]),
+                        "Order id is ORD-5555569 and address is %s" % address)
+
+    assert messages[-3:] == ["Your address has been updated.", RESUME_MESSAGES[CASHBACK], ASK_CASHBACK_ORDER]
+
+
+def test_llm_cannot_unblock_a_failed_flow():
+    prior = {"primary_focus_intent": TRACK, "blocked_intents": [TRACK],
+             "track_delivery_delay": {"status": "FAILED", "order_id": ORDER_ID, "delivery_status": "NOT_FOUND"}}
+    conversation = make_conversation(prior, [("User", "Where is %s?" % ORDER_ID)])
+
+    run_turn(conversation, llm_state(PROMO, [PROMO], blocked_intents=[]), "My promo code fails")
+
+    assert conversation.current_chat_bot_state.blocked_intents == [TRACK]

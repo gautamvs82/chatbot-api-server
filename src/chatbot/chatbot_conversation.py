@@ -577,6 +577,9 @@ class ChatBotConversation:
                 updated_chat_bot_state.active_intents.append(intent)
 
     def validate_and_correct(self, username, conversation_id, updated_chat_bot_state, user_message):
+        # Only the code blocks a flow, when it fails. The LLM tends to mark a flow blocked when the customer puts it
+        # aside ("before that, ..."), which would stop it from picking up again.
+        updated_chat_bot_state.blocked_intents = list(self.current_chat_bot_state.blocked_intents)
         self.invalid_order_ids = () if find_order_ids(user_message) else tuple(find_invalid_order_ids(user_message))
         self._correct_focus_intent(updated_chat_bot_state)
         self._route_by_keywords(updated_chat_bot_state, user_message)
