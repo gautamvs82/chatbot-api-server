@@ -4,14 +4,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from chatbot.chatbot_conversation import ChatBotConversation
+from chatbot.chatbot_conversation import ChatBotConversation, invalid_order_id_message
 from chatbot.data_model import ChatBotState, TaskStatus, TrackDeliveryDelaySlots
 
 INTENT = "TRACK_DELIVERY_DELAY"
 ADDRESS_INTENT = "CHANGE_DELIVERY_ADDRESS"
 ORDER_ID = "ORD-1000001"
 OTHER_ORDER_ID = "ORD-2000002"
-ADDRESS = "12 MG Road, Pune"
+ADDRESS = "12 MG Road, Pune 411001"
 
 
 @pytest.fixture(autouse=True)
@@ -280,7 +280,7 @@ def test_malformed_order_id_is_rejected():
     conversation = make_conversation()
     correct(conversation, llm_state(order_id="ORD-77"), "Where is ORD-77?")
 
-    assert "share the order id" in respond(conversation)[0]
+    assert respond(conversation) == [invalid_order_id_message(["ORD-77"])]
     conversation.get_delivery_delay_details.assert_not_called()
 
 
