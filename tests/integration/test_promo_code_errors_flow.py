@@ -61,3 +61,14 @@ def test_expired_promo_code_is_reported_with_its_expiry_date(chat, promo_backend
     result = "Your code NEWYEAR25 expired on 2025-12-31."
     assert replies == ["I'm checking with the backend ...", result]
     assert_promo_check_finished(chat.state(), "NEWYEAR25", result)
+
+
+def test_unknown_promo_code_is_reported_as_invalid(chat):
+    # Uses the mock backend as it is: it doesn't know FAKE99, and that lookup doesn't depend on the date
+    ask_about_a_promo_code_error(chat)
+
+    replies = chat.send("The promo code is FAKE99")
+
+    result = "Your code FAKE99 is not a valid promo code. Please check the code and try again."
+    assert replies == ["I'm checking with the backend ...", result]
+    assert_promo_check_finished(chat.state(), "FAKE99", result)

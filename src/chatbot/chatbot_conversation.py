@@ -640,14 +640,15 @@ class ChatBotConversation:
         return json.dumps(message_complete)
 
     def get_promo_code_policy(self, promo_code):
-        policy_details = {
+        # Mock backend lookup. Returns None for a code the backend doesn't know.
+        minimum_cart_values = {"SUMMER20": 1000, "WINTER10": 1500}
+        if promo_code not in minimum_cart_values:
+            return None
+        return {
             "promo_code": promo_code,
             "expiry_date": "2026-12-31",
-            "minimum_cart_value": 1000
+            "minimum_cart_value": minimum_cart_values[promo_code],
         }
-        if promo_code == "WINTER10":
-            policy_details["minimum_cart_value"] = 1500
-        return policy_details
 
     def get_cart_value(self):
         return 1200
@@ -708,6 +709,13 @@ class ChatBotConversation:
         yield self._send(username, conversation_id, "I'm checking with the backend ...")
         promo_code_policy = self.get_promo_code_policy(promo.promo_code)
         print("promo_code_policy:", promo_code_policy)
+        if promo_code_policy is None:
+            promo.result_message = "Your code %s is not a valid promo code. Please check the code and try again." % \
+                promo.promo_code
+            self._finish_intent(promo, "PROMO_CODE_ERRORS", TaskStatus.COMPLETED)
+            self._save_state(username, conversation_id)
+            yield self._send(username, conversation_id, promo.result_message)
+            return
         cart_value = self.get_cart_value()
         print("cart_value:", cart_value)
         if promo_code_policy["expiry_date"] < datetime.now().date().isoformat():

@@ -347,3 +347,47 @@ def test_turn_about_another_intent_cannot_mark_the_promo_finished():
     state = correct(make_conversation(), llm_state(status="COMPLETED", focus=other, active_intents=[other]), "My cashback is missing")
 
     assert state.promo_code_errors.status == TaskStatus.NOT_STARTED
+
+
+UNKNOWN_CODE_RESULT = "Your code FAKE99 is not a valid promo code. Please check the code and try again."
+
+
+def test_unknown_code_is_reported_as_invalid():
+    conversation = make_conversation()
+    conversation.get_promo_code_policy = MagicMock(return_value=None)
+
+    messages = run_turn(conversation, llm_state(promo_code="FAKE99"))
+
+    assert messages == [CHECKING, UNKNOWN_CODE_RESULT]
+    conversation.get_cart_value.assert_not_called()
+    promo = conversation.current_chat_bot_state.promo_code_errors
+    assert promo.status == TaskStatus.COMPLETED
+    assert promo.result_message == UNKNOWN_CODE_RESULT
+
+
+def test_follow_up_after_an_unknown_code_repeats_the_result():
+    conversation = make_conversation()
+    conversation.get_promo_code_policy = MagicMock(return_value=None)
+    run_turn(conversation, llm_state(promo_code="FAKE99"))
+
+    messages = run_turn(conversation, llm_state(status="COMPLETED", promo_code="FAKE99"), "Why?")
+
+    assert messages == ["Your code FAKE99 is not a valid promo code. Please check the code and try again. "
+                        "To check it again or try another code, please reply with the code."]
+
+
+def test_corrected_code_after_an_unknown_one_is_checked():
+    conversation = make_conversation()
+    conversation.get_promo_code_policy = MagicMock(side_effect=lambda code: None if code == "FAKE99" else policy())
+    run_turn(conversation, llm_state(promo_code="FAKE99"))
+
+    messages = run_turn(conversation, llm_state(status="COMPLETED", promo_code=CODE), "Sorry, it is %s" % CODE)
+
+    assert messages[-1] == "Your code SUMMER20 is valid and can be applied to your cart"
+
+
+def test_mock_backend_does_not_know_made_up_codes():
+    conversation = make_conversation()
+    del conversation.get_promo_code_policy
+
+    assert conversation.get_promo_code_policy("FAKE99") is None
