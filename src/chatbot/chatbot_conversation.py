@@ -550,6 +550,16 @@ class ChatBotConversation:
         elif intent in ("CASHBACK_NOT_RECEIVED", "TRACK_DELIVERY_DELAY"):
             self._correct_order_lookup_state(updated_chat_bot_state, intent, user_message)
 
+    def _track_focus_intent(self, updated_chat_bot_state):
+        # An unfinished flow must be in active_intents, or it is forgotten once the customer switches to another one.
+        # The LLM sometimes sets primary_focus_intent without listing it there.
+        focus = updated_chat_bot_state.primary_focus_intent
+        slot_name = CORRECTED_INTENTS.get(focus)
+        if slot_name is None or focus in updated_chat_bot_state.active_intents:
+            return
+        if getattr(updated_chat_bot_state, slot_name).status not in FINISHED_STATUSES:
+            updated_chat_bot_state.active_intents.append(focus)
+
     def _keep_unfinished_intents(self, updated_chat_bot_state, user_message):
         # "But, before that, update my address" moves the focus, and the flow left unfinished must not be forgotten,
         # even if the LLM drops it from active_intents
@@ -584,6 +594,7 @@ class ChatBotConversation:
                     setattr(updated_chat_bot_state, slot_name, prior)
 
         self._correct_intent_state(updated_chat_bot_state, updated_chat_bot_state.primary_focus_intent, user_message)
+        self._track_focus_intent(updated_chat_bot_state)
         self.current_chat_bot_state = updated_chat_bot_state
         if not self.relational_database.update_chat_bot_state(username, conversation_id, self.current_chat_bot_state):
             print("Failed to update conversation state.")

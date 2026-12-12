@@ -216,3 +216,33 @@ def test_failed_flow_does_not_pick_up_again():
 
     assert messages[-1] == "Your code SUMMER20 is valid and can be applied to your cart"
     conversation.get_delivery_delay_details.assert_not_called()
+
+
+def test_flow_the_llm_left_out_of_active_intents_still_picks_up_again():
+    # The conversation from the bug report, with the LLM listing no active intents on the first turn
+    conversation = make_conversation()
+    messages = run_turn(conversation, llm_state(CASHBACK, []), "I have not received the cashback for one of my orders")
+    assert messages == [ASK_CASHBACK_ORDER]
+    assert conversation.current_chat_bot_state.active_intents == [CASHBACK]
+
+    messages = run_turn(conversation, llm_state(ADDRESS, [ADDRESS]),
+                        "Before that, could you please change the delivery address for my last order ?")
+    assert messages == ["Could you please share order id and delivery address ?"]
+
+    address = "Cannaught Palace, Delhi - 100002"
+    messages = run_turn(conversation, llm_state(ADDRESS, [ADDRESS]),
+                        "Order id is ORD-5555568 and address is %s" % address)
+
+    conversation.update_delivery_address.assert_called_once_with(order_id="ORD-5555568", new_address=address)
+    conversation.get_cashback_details.assert_not_called()
+    assert messages[-3:] == ["Your address has been updated.", RESUME_MESSAGES[CASHBACK], ASK_CASHBACK_ORDER]
+
+
+def test_finished_flow_is_not_added_back_to_active_intents():
+    conversation = make_conversation()
+
+    run_turn(conversation, llm_state(CASHBACK, []), "My cashback for %s is missing" % ORDER_ID)
+
+    conversation.get_cashback_details.assert_called_once_with(ORDER_ID)
+    assert conversation.current_chat_bot_state.active_intents == []
+
