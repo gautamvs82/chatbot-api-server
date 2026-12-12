@@ -11,6 +11,7 @@ from .data_model import (
     ChatBotState,
     PromoCodeErrorSlots,
     TaskStatus,
+    TrackDeliveryDelaySlots,
 )
 from .relational_database import RelationalDatabase
 
@@ -106,6 +107,20 @@ def closing_message_kind(text):
     return "acknowledgement"
 
 
+# Complaints such as "That's too late" or "This is ridiculous". They get an apology rather than a repeat of the result.
+FRUSTRATION_PATTERN = re.compile(
+    r"\b(?:(?:too|so|very|way too|really) (?:late|long|slow)|taking (?:so|too|very) long|takes (?:so|too) long|"
+    r"un-?acceptable|not acceptable|ridiculous|frustrat\w*|annoy\w*|disappoint\w*|terrible|horrible|awful|"
+    r"pathetic|worst|useless|hopeless|not happy|unhappy|upset|angry|furious|fed up|sick of|tired of|"
+    r"still waiting|still not|still hasn't|still haven't|poor service|bad service|no use|joke|nonsense|wtf)\b",
+    re.IGNORECASE)
+SORRY_PREFIX = "I'm really sorry for the inconvenience, and I understand how frustrating this is."
+
+
+def is_frustrated(text):
+    return FRUSTRATION_PATTERN.search((text or "").replace("\u2019", "'")) is not None
+
+
 def find_mentioned_intents(text):
     mentioned = [intent for intent, pattern in INTENT_KEYWORDS.items() if pattern.search(text or "")]
     # "Where is my cashback?" is about the cashback, not a late delivery. Address changes can be asked alongside a delay.
@@ -130,8 +145,10 @@ def normalize_address(text):
 class ChatBotConversation:
     # Set when the LLM couldn't process the current message
     llm_failed = False
-    # Set when the current message only closes the conversation, e.g. "Ok, thanks"
-    closing_reply = None
+    # Set when the current message is answered without the LLM, e.g. "Ok, thanks" or "That's too late"
+    direct_reply = None
+    # Set when the customer sounds frustrated, so the flow's replies start with an apology
+    frustrated = False
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
@@ -233,6 +250,28 @@ class ChatBotConversation:
         if kind == "farewell" or (last_system_message or "").endswith(ANYTHING_ELSE_QUESTION):
             return FAREWELL_REPLY
         return THANKS_REPLY if kind == "thanks" else ANYTHING_ELSE_QUESTION
+
+    def _apology_reply(self, user_message):
+        # Returns an apology for a complaint about a finished flow, e.g. "That's too late" after a delay was reported.
+        # Returns None if the message also asks for something, so the usual handling (with an apology) applies.
+        state = self.current_chat_bot_state
+        focus = state.primary_focus_intent
+        if not is_frustrated(user_message) or find_order_ids(user_message) or self._flow_awaiting_customer():
+            return None
+        if any(intent != focus for intent in find_mentioned_intents(user_message)):
+            return None
+        if focus == "TRACK_DELIVERY_DELAY":
+            delay = TrackDeliveryDelaySlots.model_validate(state.track_delivery_delay)
+            if delay.status in FINISHED_STATUSES and delay.delivery_status == "DELAYED":
+                # Only what the backend reported: the bot can't promise a faster delivery
+                reason = "It has been held up because %s, and it" % delay.delay_reason if delay.delay_reason else "It"
+                return ("I'm really sorry for the delay with order %s, and I understand how frustrating this is. "
+                        "%s should now arrive by %s. %s" % (delay.order_id, reason, delay.revised_eta, ANYTHING_ELSE_QUESTION))
+            if delay.status in FINISHED_STATUSES:
+                return "%s %s %s" % (SORRY_PREFIX, self._delivery_delay_summary(delay), ANYTHING_ELSE_QUESTION)
+        if focus is None:
+            return None
+        return "%s %s" % (SORRY_PREFIX, ANYTHING_ELSE_QUESTION)
 
     def _customer_messages(self):
         return [message for sender, message in self.conversation_history if sender == "User"]
@@ -702,9 +741,22 @@ class ChatBotConversation:
     async def generate_responses(self, username, conversation_id):
         if self.llm_failed:
             yield self._send(username, conversation_id, "Sorry, I couldn't process that just now. Please try again.")
-        elif self.closing_reply is not None:
-            yield self._send(username, conversation_id, self.closing_reply)
-        elif self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
+        elif self.direct_reply is not None:
+            yield self._send(username, conversation_id, self.direct_reply)
+        else:
+            for event in self._generate_flow_responses(username, conversation_id):
+                yield event
+
+        yield self.generate_message_complete(username=username,
+                                             conversation_id=conversation_id)
+
+    def _generate_flow_responses(self, username, conversation_id):
+        if self.frustrated:
+            yield self._send(username, conversation_id, "I'm really sorry for the trouble.")
+            if self.current_chat_bot_state.primary_focus_intent is None:
+                yield self._send(username, conversation_id, "Could you please tell me more about the issue so I can help ?")
+                return
+        if self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
             for event in self._generate_promo_responses(username, conversation_id):
                 yield event
         elif self.current_chat_bot_state.primary_focus_intent == "CHANGE_DELIVERY_ADDRESS":
@@ -721,9 +773,6 @@ class ChatBotConversation:
             for event in self._generate_cashback_responses(username, conversation_id):
                 yield event
 
-        yield self.generate_message_complete(username=username,
-                                             conversation_id=conversation_id)
-
     def update(self, username, conversation_id, message, message_id, sent_at):
         initial_data = self.relational_database.get_chat_bot_state(username=username,
                                                                        conversation_id=conversation_id)
@@ -731,10 +780,11 @@ class ChatBotConversation:
         self.current_chat_bot_state = chat_bot_state.model_copy(update=initial_data, deep=True)
         self.conversation_history = self.relational_database.get_message_history(username=username,
                                                                                  conversation_id=conversation_id)
-        self.closing_reply = self._closing_reply(message)
-        if self.closing_reply is not None:
+        self.frustrated = is_frustrated(message)
+        self.direct_reply = self._closing_reply(message) or self._apology_reply(message)
+        if self.direct_reply is not None:
             # Nothing for the LLM to do, and skipping it keeps the finished flows' state exactly as it was
-            print("Closing message, replying with:", self.closing_reply)
+            print("Replying without the LLM:", self.direct_reply)
             self._record_user_message(username, conversation_id, message, message_id, sent_at)
             return
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
