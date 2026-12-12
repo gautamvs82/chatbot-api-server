@@ -169,6 +169,42 @@ def promo_code_in_text(promo_code, text):
     return bool(promo_code) and re.search(rf"(?<!\w){re.escape(promo_code)}(?!\w)", text or "", re.IGNORECASE) is not None
 
 
+# Where a message gives an address: "address is X", "new address: X", "change it to X", "deliver ORD-1234567 to X"
+ADDRESS_INTRO_PATTERNS = (
+    re.compile(r"\baddress\s*(?:is|:|-|to|should be|will be|would be)\s+(.+)", re.IGNORECASE),
+    re.compile(r"\b(?:change|update|deliver|ship|send|move)\b.*?\bto\s+(.+)", re.IGNORECASE),
+)
+# What follows an address but isn't part of it: "X and the order id is ORD-1234567", "X for order ORD-1234567", "X please"
+ADDRESS_TAIL_PATTERN = re.compile(
+    r"(?:\s*[,.]?\s*(?:\b(?:and|for|of|with)\b\s+)?(?:\b(?:my|the|this)\b\s+)?\border(?:\s+id)?\b.*$)|"
+    r"(?:\s*[,.]?\s*\b(?:please|thanks|thank you)\b.*$)", re.IGNORECASE)
+# Words that show some text is about a flow rather than being an address
+NOT_ADDRESS_PATTERN = re.compile(r"\b(?:order|cash[\s-]?back|promo|code|coupon|wallet|delay|track)\b|\?", re.IGNORECASE)
+# Words that show a whole message is a request rather than only an address
+REQUEST_WORDS_PATTERN = re.compile(
+    r"\b(?:could|can|would|will|please|change|update|want|need|help|before|after|address)\b", re.IGNORECASE)
+
+
+def find_address(text, bare_allowed=False):
+    """Returns the delivery address the customer typed in the message, or None.
+
+    The LLM sometimes keeps an old address instead of the one in the message, so the code reads it too. Only text that
+    looks like an address counts: it has a digit (house number or postal code) or a comma. With bare_allowed, as when
+    the customer was just asked for an address, a message that is only an address counts too.
+    """
+    text = ORDER_ID_LIKE_PATTERN.sub(" ", text or "")
+    candidates = [match.group(1) for pattern in ADDRESS_INTRO_PATTERNS for match in [pattern.search(text)] if match]
+    if not candidates and bare_allowed and not NOT_ADDRESS_PATTERN.search(text) and \
+            not REQUEST_WORDS_PATTERN.search(text):
+        candidates = [text]
+    for candidate in candidates:
+        address = ADDRESS_TAIL_PATTERN.sub("", candidate).strip(" \t.,;:!-")
+        if len(address) >= 5 and re.search(r"[A-Za-z]", address) and re.search(r"\d|,", address) and \
+                not NOT_ADDRESS_PATTERN.search(address):
+            return address
+    return None
+
+
 def normalize_address(text):
     # Lets "12 MG Road, Pune" match "12 mg road pune" when checking what the customer typed
     return re.sub(r"[^a-z0-9]", "", (text or "").lower())
@@ -386,8 +422,8 @@ class ChatBotConversation:
         if prior.status in FINISHED_STATUSES and prior.order_id is not None:
             # Only details typed in this message start a new request. Anything else must not change the address again.
             new_order_id = next((order_id for order_id in find_order_ids(user_message) if order_id != prior.order_id), None)
-            new_address = llm_address if typed_in([user_message]) else None
-            is_new_address = new_address is not None and normalized_address != normalize_address(prior.new_address)
+            new_address = llm_address if typed_in([user_message]) else self._find_address(user_message)
+            is_new_address = new_address is not None and normalize_address(new_address) != normalize_address(prior.new_address)
             # With a mistyped order id, the new address may be meant for another order, so nothing is changed
             if (new_order_id is None and not is_new_address) or self.invalid_order_ids:
                 updated_chat_bot_state.change_delivery_address = prior
@@ -404,7 +440,11 @@ class ChatBotConversation:
             order_id = self._resolve_order_id(updated_chat_bot_state, updated_chat_bot_state.change_delivery_address.order_id,
                                               prior.order_id, user_message)
             customer_messages = self._customer_messages()
-            if typed_in(customer_messages):
+            # An address in this message wins over one given earlier
+            message_address = llm_address if typed_in([user_message]) else self._find_address(user_message)
+            if message_address:
+                new_address = message_address
+            elif typed_in(customer_messages):
                 new_address = llm_address
             else:
                 normalized_prior = normalize_address(prior.new_address)
@@ -416,6 +456,12 @@ class ChatBotConversation:
             order_id=order_id, new_address=new_address)
         if order_id:
             updated_chat_bot_state.global_order_id = order_id
+
+    def _find_address(self, user_message):
+        # A message that is only an address counts when the bot's last message asked for one
+        last_system_message = next((message for sender, message in reversed(self.conversation_history)
+                                    if sender == "System"), "")
+        return find_address(user_message, bare_allowed="address" in last_system_message.lower())
 
     def _correct_order_lookup_state(self, updated_chat_bot_state, intent, user_message):
         # For intents that only need an order id. Order ids and status are not taken on trust from the LLM: they come

@@ -310,11 +310,21 @@ def test_follow_up_does_not_repeat_a_completed_update(llm_status, message):
     assert INTENT not in conversation.current_chat_bot_state.active_intents
 
 
+def test_new_address_the_llm_missed_is_still_used():
+    # The LLM keeps the old address, but the customer typed a new one
+    conversation = make_conversation(finished_prior())
+
+    run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address=ADDRESS),
+             "Please update the address to 7 Lake View, Goa")
+
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="7 Lake View, Goa")
+
+
 def test_completed_follow_up_explains_how_to_change_it_again():
     conversation = make_conversation(finished_prior())
 
     messages = run_turn(conversation, llm_state(status="COMPLETED", order_id=ORDER_ID, new_address=ADDRESS),
-                        "Please update the address to 7 Lake View, Goa")
+                        "Can I change the address again?")
 
     assert "please reply with just the new address" in messages[0]
     conversation.update_delivery_address.assert_not_called()

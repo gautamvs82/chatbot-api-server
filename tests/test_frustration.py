@@ -42,6 +42,11 @@ DELAY_APOLOGY = ("I'm really sorry for the delay with order ORD-0012345, and I u
                  "2026-12-20. " + ANYTHING_ELSE_QUESTION)
 
 
+@pytest.fixture(autouse=True)
+def no_sleep(monkeypatch):
+    monkeypatch.setattr("chatbot.chatbot_conversation.time.sleep", lambda _: None)
+
+
 def make_conversation(saved_state, history, llm_result=None):
     # Skips __init__, which needs Ollama and the database
     conversation = ChatBotConversation.__new__(ChatBotConversation)
@@ -161,11 +166,14 @@ def test_complaint_asking_for_another_flow_is_handled_normally():
                                               "active_intents": ["CHANGE_DELIVERY_ADDRESS"]})
     conversation = make_conversation(FINISHED_DELAY, DELAY_HISTORY, llm_result=llm_result)
 
+    conversation.update_delivery_address = MagicMock(return_value=True)
+
     messages = send(conversation, "That's too late, change the address to 12 MG Road, Pune")
 
     conversation.base_llm.with_structured_output.assert_called_once()
     assert messages[0] == "I'm really sorry for the trouble."
     assert DELAY_APOLOGY not in messages
+    conversation.update_delivery_address.assert_called_once_with(order_id=ORDER_ID, new_address="12 MG Road, Pune")
 
 
 def test_complaint_with_no_flow_asks_what_went_wrong():
