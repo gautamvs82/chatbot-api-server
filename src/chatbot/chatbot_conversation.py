@@ -39,6 +39,73 @@ INTENT_KEYWORDS = {
 }
 
 
+# Closing words. A message made up only of these phrases ("Ok, thanks", "Got it, bye") gets a polite reply instead
+# of a repeat of the last flow's result. Longer phrases come first so that "thank you" wins over "thank".
+THANKS_PHRASES = (
+    "thank you so much", "thank you very much", "thanks so much", "thanks very much", "thanks a lot", "thanks a ton",
+    "many thanks", "much appreciated", "appreciate it", "thank you", "thank u", "thanks", "thank", "thanx", "thx",
+    "tysm", "ty", "cheers",
+)
+# Words that can only mean the customer is leaving. They end the chat even while a flow waits for details.
+GOODBYE_PHRASES = (
+    "have a nice day", "have a good day", "have a great day", "goodbye", "good bye", "bye bye", "see you",
+    "take care", "bye",
+)
+# Words that usually mean the customer is done, but could also answer a flow's question, e.g. "No" to "share the
+# order id". They end the chat only when no flow is waiting for details.
+FAREWELL_PHRASES = (
+    "that's all", "that is all", "that's it", "nothing else", "no thanks", "no thank you", "i'm good", "im good",
+    "all good", "nope", "no",
+)
+ACKNOWLEDGEMENT_PHRASES = (
+    "sounds good", "got it", "all right", "alright", "okay", "okk", "ok", "k", "sure", "great", "cool", "fine",
+    "noted", "perfect", "nice", "awesome", "understood", "that helps", "that's helpful", "good", "will do",
+)
+# Words that can go with the phrases above without changing what the message means
+CLOSING_FILLER_WORDS = (
+    "for the help", "for your help", "for helping", "for the info", "for the information", "for checking",
+    "for that", "again", "so much", "very much", "a lot", "really", "then", "and", "oh", "hmm", "mate", "sir",
+    "madam",
+)
+
+
+def _phrase_pattern(phrases):
+    return "|".join(re.escape(phrase) for phrase in sorted(phrases, key=len, reverse=True))
+
+
+CLOSING_MESSAGE_PATTERN = re.compile(
+    r"(?:(?:%s)\b\s*)+" % _phrase_pattern(
+        THANKS_PHRASES + GOODBYE_PHRASES + FAREWELL_PHRASES + ACKNOWLEDGEMENT_PHRASES + CLOSING_FILLER_WORDS))
+THANKS_PATTERN = re.compile(r"\b(?:%s)\b" % _phrase_pattern(THANKS_PHRASES))
+GOODBYE_PATTERN = re.compile(r"(?<![\w'])(?:%s)(?![\w'])" % _phrase_pattern(GOODBYE_PHRASES))
+FAREWELL_PATTERN = re.compile(r"(?<![\w'])(?:%s)(?![\w'])" % _phrase_pattern(FAREWELL_PHRASES))
+
+ANYTHING_ELSE_QUESTION = "Is there anything else I can help you with ?"
+THANKS_REPLY = "You're welcome! " + ANYTHING_ELSE_QUESTION
+FAREWELL_REPLY = "Thank you for contacting us. Have a great day!"
+
+
+def _normalize_closing_text(text):
+    text = (text or "").lower().replace("’", "'")
+    # Drops punctuation and emoji, keeping the apostrophes in "that's" and "i'm"
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z' ]", " ", text)).strip()
+
+
+def closing_message_kind(text):
+    """Returns "goodbye", "farewell", "thanks" or "acknowledgement" for a message made up only of closing words,
+    else None."""
+    normalized = _normalize_closing_text(text)
+    if not normalized or not CLOSING_MESSAGE_PATTERN.fullmatch(normalized):
+        return None
+    if GOODBYE_PATTERN.search(normalized):
+        return "goodbye"
+    if FAREWELL_PATTERN.search(normalized):
+        return "farewell"
+    if THANKS_PATTERN.search(normalized):
+        return "thanks"
+    return "acknowledgement"
+
+
 def find_mentioned_intents(text):
     mentioned = [intent for intent, pattern in INTENT_KEYWORDS.items() if pattern.search(text or "")]
     # "Where is my cashback?" is about the cashback, not a late delivery. Address changes can be asked alongside a delay.
@@ -63,6 +130,8 @@ def normalize_address(text):
 class ChatBotConversation:
     # Set when the LLM couldn't process the current message
     llm_failed = False
+    # Set when the current message only closes the conversation, e.g. "Ok, thanks"
+    closing_reply = None
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
@@ -126,6 +195,12 @@ class ChatBotConversation:
             # The model can abort or return invalid output. The customer's message is still recorded below.
             print("LLM failed to process the message:", e)
         print("Message is processed.")
+        self._record_user_message(username, conversation_id, user_message, message_id, sent_at)
+        if updated_state is not None:
+            print("Updated state:", updated_state.model_dump_json(indent=2))
+        return updated_state
+
+    def _record_user_message(self, username, conversation_id, user_message, message_id, sent_at):
         self.conversation_history.append(("User", user_message))
         message_data = {
             "message_id": message_id,
@@ -134,9 +209,30 @@ class ChatBotConversation:
             "sent_at": sent_at
         }
         self.relational_database.add_message(username, conversation_id, message_data)
-        if updated_state is not None:
-            print("Updated state:", updated_state.model_dump_json(indent=2))
-        return updated_state
+
+    def _flow_awaiting_customer(self):
+        # True while the current flow still needs something from the customer, e.g. an order id it asked for.
+        # "Ok" then means "here it comes", so the flow should repeat its question rather than say goodbye.
+        state = self.current_chat_bot_state
+        slot_name = CORRECTED_INTENTS.get(state.primary_focus_intent)
+        if slot_name is None:
+            return False
+        slots = type(getattr(ChatBotState(), slot_name)).model_validate(getattr(state, slot_name))
+        return slots.status not in FINISHED_STATUSES and slots.status != TaskStatus.NOT_STARTED
+
+    def _closing_reply(self, user_message):
+        # Returns the reply to a closing message such as "Ok, thanks", or None if the message needs the usual handling
+        kind = closing_message_kind(user_message)
+        if kind == "goodbye":
+            return FAREWELL_REPLY
+        if kind is None or self._flow_awaiting_customer():
+            return None
+        last_system_message = next((message for sender, message in reversed(self.conversation_history)
+                                    if sender == "System"), None)
+        # Once "anything else?" has been asked, "no", "ok" or "thanks" all mean the customer is done
+        if kind == "farewell" or (last_system_message or "").endswith(ANYTHING_ELSE_QUESTION):
+            return FAREWELL_REPLY
+        return THANKS_REPLY if kind == "thanks" else ANYTHING_ELSE_QUESTION
 
     def _customer_messages(self):
         return [message for sender, message in self.conversation_history if sender == "User"]
@@ -606,6 +702,8 @@ class ChatBotConversation:
     async def generate_responses(self, username, conversation_id):
         if self.llm_failed:
             yield self._send(username, conversation_id, "Sorry, I couldn't process that just now. Please try again.")
+        elif self.closing_reply is not None:
+            yield self._send(username, conversation_id, self.closing_reply)
         elif self.current_chat_bot_state.primary_focus_intent == "PROMO_CODE_ERRORS":
             for event in self._generate_promo_responses(username, conversation_id):
                 yield event
@@ -633,6 +731,12 @@ class ChatBotConversation:
         self.current_chat_bot_state = chat_bot_state.model_copy(update=initial_data, deep=True)
         self.conversation_history = self.relational_database.get_message_history(username=username,
                                                                                  conversation_id=conversation_id)
+        self.closing_reply = self._closing_reply(message)
+        if self.closing_reply is not None:
+            # Nothing for the LLM to do, and skipping it keeps the finished flows' state exactly as it was
+            print("Closing message, replying with:", self.closing_reply)
+            self._record_user_message(username, conversation_id, message, message_id, sent_at)
+            return
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
         if updated_state is None:
             # The saved state is left as it was, so the customer can simply try again
