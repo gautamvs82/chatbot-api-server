@@ -1,6 +1,12 @@
 import threading
+import time
+import uuid
+from datetime import datetime, timedelta
 from typing import Optional, Annotated, Union, Literal
-from urllib.parse import quote_plus
+
+from sqlalchemy import Column, DateTime, ForeignKeyConstraint, Index, delete, func, text
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.engine import URL
 from sqlmodel import create_engine, SQLModel, Field, JSON, Session, select
 
 from chatbot.data_model import ChatBotState
@@ -21,26 +27,74 @@ ConversationStatus = Annotated[
     Field(discriminator="status"),
 ]
 
-class MessageItem(SQLModel):
-    message_id: str = Field(default=None)
-    sender: str = Field(default=None)
-    message: str = Field(default=None)
-    sent_at: str = Field(default=None)
-
 class Conversation(SQLModel, table=True):
+    # Databases created before messages and statuses got their own tables still have the old JSON columns "status"
+    # and "messages" here. They are no longer read or written; migrate_json_columns copies them to the new tables.
     username: Optional[str] = Field(primary_key=True)
     conversation_id: Optional[str] = Field(primary_key=True)
-    status: Optional[list[ConversationStatus]] = Field(default=[], sa_type=JSON)
-    messages: Optional[list[MessageItem]] = Field(default=[], sa_type=JSON)
+
+def _conversation_foreign_key():
+    return ForeignKeyConstraint(["username", "conversation_id"],
+                                ["conversation.username", "conversation.conversation_id"])
+
+class ConversationMessage(SQLModel, table=True):
+    # One row per message, so adding a message is an insert instead of rewriting the whole conversation
+    __tablename__ = "conversation_message"
+    __table_args__ = (
+        _conversation_foreign_key(),
+        Index("ix_conversation_message_conversation", "username", "conversation_id", "id"),
+    )
+    # Increases with each insert, so it orders the messages within a conversation
+    id: Optional[int] = Field(default=None, primary_key=True)
+    username: str
+    conversation_id: str
+    message_id: Optional[str] = None
+    sender: str
+    message: str
+    sent_at: Optional[str] = None
+
+class ConversationStatusChange(SQLModel, table=True):
+    # One row per status change. The latest row is the conversation's current status.
+    __tablename__ = "conversation_status"
+    __table_args__ = (
+        _conversation_foreign_key(),
+        Index("ix_conversation_status_conversation", "username", "conversation_id", "id"),
+    )
+    id: Optional[int] = Field(default=None, primary_key=True)
+    username: str
+    conversation_id: str
+    status: str
+    created_at: Optional[str] = None
+    closed_by: Optional[str] = None
+    close_reason: Optional[str] = None
+    closed_at: Optional[str] = None
+
+    def as_dict(self):
+        if self.status == "open":
+            return ConversationStatusOpen(created_at=self.created_at).model_dump()
+        return ConversationStatusClosed(closed_by=self.closed_by, close_reason=self.close_reason,
+                                        closed_at=self.closed_at).model_dump()
 
 class ConversationState(SQLModel, table=True):
     username: Optional[str] = Field(primary_key=True)
     conversation_id: Optional[str] = Field(primary_key=True)
     chat_bot_state: Optional[ChatBotState] = Field(default={}, sa_type=JSON)
 
+class ConversationTurnLock(SQLModel, table=True):
+    # Held while a message in the conversation is being processed, so two messages can't both load the same state and
+    # then overwrite each other's changes. It works across server processes, and expires in case one dies mid-turn.
+    __tablename__ = "conversation_turn_lock"
+    username: str = Field(primary_key=True)
+    conversation_id: str = Field(primary_key=True)
+    token: str
+    locked_until: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+
 class RelationalDatabase:
     _instance = None
     _lock = threading.Lock()
+
+    # How often to retry while waiting for another message in the conversation to finish
+    TURN_LOCK_POLL_SECONDS = 0.2
 
     @classmethod
     def get_instance(cls):
@@ -51,129 +105,152 @@ class RelationalDatabase:
         return cls._instance
 
     def __init__(self):
-        settings = Settings()
-        encoded_password = quote_plus(settings.password)
-        database_url = f"postgresql+psycopg://{settings.user_name}:{encoded_password}@localhost:5432/{settings.database_name}"
-        self.engine = create_engine(database_url, echo=True)
-        SQLModel.metadata.create_all(self.engine)
+        self.settings = settings = Settings()
+        database_url = URL.create("postgresql+psycopg", username=settings.user_name, password=settings.password,
+                                  host=settings.database_host, port=settings.database_port,
+                                  database=settings.database_name)
+        # None turns psycopg's prepared statements off, see Settings.database_prepared_statements
+        connect_args = {} if settings.database_prepared_statements else {"prepare_threshold": None}
+        self.engine = create_engine(database_url, echo=settings.database_echo, pool_size=settings.database_pool_size,
+                                    max_overflow=settings.database_max_overflow, pool_pre_ping=True,
+                                    connect_args=connect_args)
+        self.create_tables()
+
+    # Any number, as long as nothing else uses it as an advisory lock key on this database
+    CREATE_TABLES_LOCK_KEY = 7_315_006_421
+
+    def create_tables(self):
+        # Every server process does this when it starts. Without the lock, processes starting together can both try
+        # to create a missing table, and one of them fails. The lock lasts until the transaction ends, so it also
+        # works through PgBouncer in transaction mode.
+        with self.engine.begin() as connection:
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": self.CREATE_TABLES_LOCK_KEY})
+            SQLModel.metadata.create_all(connection)
+
+    def is_reachable(self):
+        with self.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return True
 
     def insert_conversation(self, username, conversation_id, created_at):
-        status = [ConversationStatusOpen(created_at=created_at).model_dump()]
-        conversation = Conversation(username=username, conversation_id=conversation_id, status=status)
         try:
             with Session(self.engine) as session:
-                session.add(conversation)
+                session.add(Conversation(username=username, conversation_id=conversation_id))
+                session.flush()
+                session.add(ConversationStatusChange(username=username, conversation_id=conversation_id,
+                                                     status="open", created_at=created_at))
                 session.commit()
-                # Refresh to populate auto-generated fields like `id` from Postgres
-                session.refresh(conversation)
-                print(f"Created Chatbot Conversation with id: {conversation.conversation_id} with username: {conversation.username}")
-                return conversation.conversation_id
+                print(f"Created Chatbot Conversation with id: {conversation_id} with username: {username}")
+                return conversation_id
         except Exception as e:
             print("Failed to insert chatbot conversation:", e)
             return None
 
     def get_conversation_status(self, username, conversation_id):
-        with Session(self.engine) as session:
-            statement = select(Conversation).where(Conversation.username == username,
-                                                   Conversation.conversation_id == conversation_id)
-            results = session.exec(statement).all()
-            if len(results) == 0:
-                return None
-            else:
-                return results[0].status[-1]
-        return None
+        return self.get_last_status(username, conversation_id)
 
     def get_chat_bot_state(self, username, conversation_id):
         with Session(self.engine) as session:
-            statement = select(ConversationState).where(ConversationState.username == username,
-                                                        ConversationState.conversation_id == conversation_id)
-            conversation_state:ConversationState = session.exec(statement).first()
-            if conversation_state:
-                return conversation_state.chat_bot_state
-        return {}
+            statement = select(ConversationState.chat_bot_state).where(
+                ConversationState.username == username, ConversationState.conversation_id == conversation_id)
+            chat_bot_state = session.exec(statement).first()
+            return chat_bot_state or {}
 
     def update_chat_bot_state(self, username, conversation_id, chat_bot_state):
-        with Session(self.engine) as session:
-            statement = select(ConversationState).where(ConversationState.username == username,
-                                                                    ConversationState.conversation_id == conversation_id)
-            conversation_state:ConversationState = session.exec(statement).first()
-            if conversation_state:
-                conversation_state.chat_bot_state = chat_bot_state.model_dump()
-                session.add(conversation_state)
+        # A single upsert instead of reading the row and then updating or inserting it
+        state = chat_bot_state.model_dump(mode="json")
+        statement = insert(ConversationState).values(username=username, conversation_id=conversation_id,
+                                                     chat_bot_state=state)
+        statement = statement.on_conflict_do_update(index_elements=["username", "conversation_id"],
+                                                    set_={"chat_bot_state": statement.excluded.chat_bot_state})
+        try:
+            with Session(self.engine) as session:
+                session.exec(statement)
                 session.commit()
-                session.refresh(conversation_state)
-                print(f"\nUpdated {conversation_state.username},{conversation_state.conversation_id}'s state to {conversation_state.chat_bot_state}")
+                print(f"\nSaved {username},{conversation_id}'s state")
                 return True
-            else:
-                conversation_state_new = ConversationState(username=username,
-                                                           conversation_id=conversation_id,
-                                                           chat_bot_state=chat_bot_state.model_dump())
-                session.add(conversation_state_new)
-                session.commit()
-                # Refresh to populate auto-generated fields like `id` from Postgres
-                session.refresh(conversation_state_new)
-                print(
-                    f"Created Chatbot Conversation State with username: {conversation_state_new.username} and "
-                    f"conversation_id: {conversation_state_new.conversation_id} with chat_bot_state: {conversation_state_new.chat_bot_state}")
-                return True
-        return False
+        except Exception as e:
+            print("Failed to save chatbot state:", e)
+            return False
 
     def add_message(self, username, conversation_id, message_data):
-        with Session(self.engine) as session:
-            statement = select(Conversation).where(Conversation.username == username,
-                                                   Conversation.conversation_id == conversation_id)
-            conversation:Conversation = session.exec(statement).first()
-            if conversation:
-                new_messages = []
-                for message in conversation.messages:
-                    new_messages.append(message)
-                new_messages.append(message_data)
-                conversation.messages = new_messages
-                session.add(conversation)
+        message = ConversationMessage(username=username, conversation_id=conversation_id,
+                                      message_id=message_data.get("message_id"), sender=message_data["sender"],
+                                      message=message_data["message"], sent_at=message_data.get("sent_at"))
+        try:
+            with Session(self.engine) as session:
+                session.add(message)
                 session.commit()
-                session.refresh(conversation)
-                print("\nAdded message to conversation:", conversation.conversation_id, " messages: ", conversation.messages)
+                print("\nAdded message to conversation:", conversation_id)
                 return True
-        return False
+        except Exception as e:
+            print("Failed to add message to conversation:", e)
+            return False
 
     def add_close_status(self, username, conversation_id, closed_by, close_reason, closed_at):
-        with Session(self.engine) as session:
-            statement = select(Conversation).where(Conversation.username == username,
-                                                   Conversation.conversation_id == conversation_id)
-            conversation:Conversation = session.exec(statement).first()
-            if conversation:
-                new_statuses = []
-                for status in conversation.status:
-                    new_statuses.append(status)
-                close_status = ConversationStatusClosed(closed_by=closed_by, close_reason=close_reason, closed_at=closed_at)
-                new_statuses.append(close_status.model_dump())
-                conversation.status = new_statuses
-                session.add(conversation)
+        status = ConversationStatusChange(username=username, conversation_id=conversation_id, status="closed",
+                                          closed_by=closed_by, close_reason=close_reason, closed_at=closed_at)
+        try:
+            with Session(self.engine) as session:
+                session.add(status)
                 session.commit()
-                session.refresh(conversation)
-                print("\nAdded status to the conversation:", conversation.conversation_id, " status: ", conversation.status)
+                print("\nClosed the conversation:", conversation_id)
                 return True
-        return False
+        except Exception as e:
+            print("Failed to close conversation:", e)
+            return False
 
     def get_last_status(self, username, conversation_id):
         with Session(self.engine) as session:
-            statement = select(Conversation).where(Conversation.username == username,
-                                                   Conversation.conversation_id == conversation_id)
-            conversation:Conversation = session.exec(statement).first()
-            if conversation and conversation.status and len(conversation.status) > 0:
-                return conversation.status[-1]
-        return None
+            statement = select(ConversationStatusChange).where(
+                ConversationStatusChange.username == username,
+                ConversationStatusChange.conversation_id == conversation_id,
+            ).order_by(ConversationStatusChange.id.desc()).limit(1)
+            status = session.exec(statement).first()
+            return status.as_dict() if status else None
 
     def get_message_history(self, username, conversation_id):
-        message_history = []
         with Session(self.engine) as session:
-            statement = select(Conversation).where(Conversation.username == username,
-                                                   Conversation.conversation_id == conversation_id)
-            conversation:Conversation = session.exec(statement).first()
-            if conversation:
-                for message in conversation.messages:
-                    message_history.append((message["sender"], message["message"]))
-        return message_history
+            statement = select(ConversationMessage.sender, ConversationMessage.message).where(
+                ConversationMessage.username == username,
+                ConversationMessage.conversation_id == conversation_id,
+            ).order_by(ConversationMessage.id)
+            return [(sender, message) for sender, message in session.exec(statement).all()]
+
+    def try_acquire_turn_lock(self, username, conversation_id, hold_seconds):
+        """Takes the conversation's turn lock if it is free or has expired. Returns its token, or None if it's held."""
+        token = uuid.uuid4().hex
+        # The database's clock decides expiry, so servers with different clocks agree on it
+        locked_until = func.now() + timedelta(seconds=hold_seconds)
+        statement = insert(ConversationTurnLock).values(username=username, conversation_id=conversation_id,
+                                                        token=token, locked_until=locked_until)
+        statement = statement.on_conflict_do_update(
+            index_elements=["username", "conversation_id"],
+            set_={"token": statement.excluded.token, "locked_until": statement.excluded.locked_until},
+            where=ConversationTurnLock.locked_until < func.now(),
+        ).returning(ConversationTurnLock.token)
+        with Session(self.engine) as session:
+            acquired = session.exec(statement).first()
+            session.commit()
+        return token if acquired else None
+
+    def acquire_turn_lock(self, username, conversation_id):
+        """Waits up to turn_lock_wait_seconds for the conversation's turn lock. Returns its token, or None."""
+        deadline = time.monotonic() + self.settings.turn_lock_wait_seconds
+        while True:
+            token = self.try_acquire_turn_lock(username, conversation_id, self.settings.turn_lock_seconds)
+            if token is not None or time.monotonic() >= deadline:
+                return token
+            time.sleep(self.TURN_LOCK_POLL_SECONDS)
+
+    def release_turn_lock(self, username, conversation_id, token):
+        # Only deletes the lock this turn took, not one another turn took after this one's expired
+        statement = delete(ConversationTurnLock).where(ConversationTurnLock.username == username,
+                                                       ConversationTurnLock.conversation_id == conversation_id,
+                                                       ConversationTurnLock.token == token)
+        with Session(self.engine) as session:
+            session.exec(statement)
+            session.commit()
 
 if __name__ == "__main2__":
     relational_database = RelationalDatabase.get_instance()

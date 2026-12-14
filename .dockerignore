@@ -1,0 +1,15 @@
+.git
+.venv
+.env
+.env.*
+.idea
+.vscode
+.pytest_cache
+**/__pycache__
+**/*.py[cod]
+tests
+prompts
+src/poc
+deploy
+Dockerfile
+compose.yaml

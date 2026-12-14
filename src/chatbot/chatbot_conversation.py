@@ -1,10 +1,14 @@
+import functools
 import json
 import re
 import time
+import uuid
 from datetime import datetime
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_ollama import ChatOllama
+import anyio
+from langchain_core.callbacks import UsageMetadataCallbackHandler
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from .data_model import (
     ChangeDeliveryAddressSlots,
@@ -13,7 +17,35 @@ from .data_model import (
     TaskStatus,
     TrackDeliveryDelaySlots,
 )
+from .llm import LlmDeadline, create_llm, get_llm_settings, log_token_usage
 from .relational_database import RelationalDatabase
+
+UPDATE_STATE_PROMPT_FILE_NAME = "./resources/dst_ecommerce_support_chatbot_prompt.txt"
+
+
+@functools.lru_cache(maxsize=1)
+def get_base_llm():
+    # Created once per process and shared by all requests, from the LLM_* settings
+    return create_llm(get_llm_settings())
+
+
+def warm_up_llm():
+    """Sends the system prompt to the model once, so it is loaded and has the prompt cached before the first turn."""
+    settings = get_llm_settings()
+    get_base_llm()
+    # Same settings as the turns, so Ollama keeps the model loaded as it is, but with a one token reply
+    llm = create_llm(settings, max_output_tokens=1)
+    started = time.monotonic()
+    llm.invoke([SystemMessage(content=read_prompt(UPDATE_STATE_PROMPT_FILE_NAME)), HumanMessage(content="Hi")])
+    print("LLM warmed up in %.1fs" % (time.monotonic() - started))
+
+
+@functools.lru_cache(maxsize=None)
+def read_prompt(file_name):
+    # Prompts are read from disk once per process. Restart the server to pick up an edited prompt.
+    with open(file_name, "r") as prompt_file:
+        return prompt_file.read()
+
 
 # Real order ids are ORD- followed by exactly 7 digits
 ORDER_ID_PATTERN = re.compile(r"ORD-\d{7}", re.IGNORECASE)
@@ -229,6 +261,10 @@ def normalize_address(text):
 class ChatBotConversation:
     # Set when the LLM couldn't process the current message
     llm_failed = False
+    # How the current message was handled: "answered" by the LLM, "keyword-fallback" when the LLM failed and the
+    # message's keywords were used instead, "failed" when neither worked, or "not-needed" for a direct reply. Sent to
+    # the client in the X-Chatbot-LLM header, since a keyword fallback otherwise looks like any other reply.
+    llm_outcome = None
     # Set when the current message is answered without the LLM, e.g. "Ok, thanks" or "That's too late"
     direct_reply = None
     # Set when the customer sounds frustrated, so the flow's replies start with an apology
@@ -241,24 +277,36 @@ class ChatBotConversation:
     resumable_intents = ()
     # False while resuming a flow that already asked for its order id, so it doesn't pick up one given for another flow
     use_shared_order_id = True
+    # The conversation's turn lock while this message is processed, see lock_turn()
+    turn_lock_token = None
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
         self.conversation_history = []
         self.current_chat_bot_state = ChatBotState()
-        self.model_name = "llama3.2:3b"
-        self.base_llm = ChatOllama(
-            model=self.model_name,
-            temperature=0.0,
-            validate_model_on_init=True,
-            keep_alive="30m",
-        )
-        self.UPDATE_STATE_PROMPT_FILE_NAME = "./resources/dst_ecommerce_support_chatbot_prompt.txt"
+        self.UPDATE_STATE_PROMPT_FILE_NAME = UPDATE_STATE_PROMPT_FILE_NAME
+
+    # Set by tests to a fake model
+    _base_llm = None
+
+    @property
+    def base_llm(self):
+        # Only made when a message needs the LLM, since making it calls the LLM server to check the model. Creating,
+        # closing and other requests then keep working while the LLM server is down.
+        if self._base_llm is None:
+            self._base_llm = get_base_llm()
+        return self._base_llm
+
+    @base_llm.setter
+    def base_llm(self, llm):
+        self._base_llm = llm
 
     def create(self, username):
         now = datetime.now()
         dt_formatted = now.strftime("%Y%m%d%H%M%S")
-        conversation_id = f"CONV#{dt_formatted}"
+        # The random part keeps ids unique when a user starts two conversations in the same second, such as a retry
+        # that reaches another server
+        conversation_id = f"CONV#{dt_formatted}-{uuid.uuid4().hex[:12]}"
         created_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         if self.relational_database.insert_conversation(username, conversation_id, created_at):
             return conversation_id
@@ -272,11 +320,7 @@ class ChatBotConversation:
         print("Current state:", self.current_chat_bot_state.model_dump_json(indent=2))
         print("Processing message:", user_message)
 
-        structured_llm = self.base_llm.with_structured_output(ChatBotState, method="json_mode")
-
-        fpr = open(self.UPDATE_STATE_PROMPT_FILE_NAME, "r")
-        system_prompt = fpr.read()
-        fpr.close()
+        system_prompt = read_prompt(self.UPDATE_STATE_PROMPT_FILE_NAME)
         conversation_history = " ".join(f"{x[0]}: {x[1]}" for x in self.conversation_history[-6:])
         state_json = self.current_chat_bot_state.model_dump_json(indent=2)
 
@@ -297,9 +341,17 @@ class ChatBotConversation:
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=human_message)
             ]
+            # Inside the try, so an unreachable LLM server gets the same fallback as a failed call
+            structured_llm = self.base_llm.with_structured_output(ChatBotState, method="json_mode")
 
             # 4. Invoke local model and return instantiated Pydantic object
-            updated_state: ChatBotState = structured_llm.invoke(messages)
+            llm_settings = get_llm_settings()
+            usage = UsageMetadataCallbackHandler()
+            deadline = LlmDeadline(llm_settings.timeout_seconds)
+            try:
+                updated_state: ChatBotState = structured_llm.invoke(messages, config={"callbacks": [usage, deadline]})
+            finally:
+                log_token_usage(usage.usage_metadata, llm_settings)
         except Exception as e:
             # The model can abort or return invalid output. The customer's message is still recorded below.
             print("LLM failed to process the message:", e)
@@ -957,16 +1009,25 @@ class ChatBotConversation:
         self._save_state(username, conversation_id)
 
     async def generate_responses(self, username, conversation_id):
-        if self.llm_failed:
-            yield self._send(username, conversation_id, "Sorry, I couldn't process that just now. Please try again.")
-        elif self.direct_reply is not None:
-            yield self._send(username, conversation_id, self.direct_reply)
-        else:
-            for event in self._generate_flow_responses(username, conversation_id):
-                yield event
+        try:
+            if self.llm_failed:
+                yield self._send(username, conversation_id,
+                                 "Sorry, I couldn't process that just now. Please try again.")
+            elif self.direct_reply is not None:
+                yield self._send(username, conversation_id, self.direct_reply)
+            else:
+                # The flows call the database, the mock backends and time.sleep, which would block the event loop and
+                # every other request on this worker. Each step of the generator runs in the threadpool instead.
+                async for event in iterate_in_threadpool(self._generate_flow_responses(username, conversation_id)):
+                    yield event
 
-        yield self.generate_message_complete(username=username,
-                                             conversation_id=conversation_id)
+            yield self.generate_message_complete(username=username,
+                                                 conversation_id=conversation_id)
+        finally:
+            # The flows save the state as they reply, so the turn only ends here. Shielded, since a client that
+            # disconnects cancels the stream and would otherwise cancel this too.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.unlock_turn, username, conversation_id)
 
     def _invalid_order_id_blocks_flow(self):
         # A mistyped order id gets "invalid" instead of a request for the order id or a repeat of an earlier result
@@ -1010,6 +1071,22 @@ class ChatBotConversation:
             return self._generate_delivery_delay_responses(username, conversation_id)
         return self._generate_cashback_responses(username, conversation_id)
 
+    def lock_turn(self, username, conversation_id):
+        # Waits for a message still being processed in this conversation, so this one starts from the state it saves.
+        # Returns False if it doesn't finish in time.
+        self.turn_lock_token = self.relational_database.acquire_turn_lock(username, conversation_id)
+        return self.turn_lock_token is not None
+
+    def unlock_turn(self, username, conversation_id):
+        # Safe to call more than once: only the first call releases the lock
+        token, self.turn_lock_token = self.turn_lock_token, None
+        if token is not None:
+            try:
+                self.relational_database.release_turn_lock(username, conversation_id, token)
+            except Exception as e:
+                # The lock expires on its own, so the conversation is only held up until then
+                print("Failed to release the turn lock:", e)
+
     def update(self, username, conversation_id, message, message_id, sent_at):
         initial_data = self.relational_database.get_chat_bot_state(username=username,
                                                                        conversation_id=conversation_id)
@@ -1023,14 +1100,18 @@ class ChatBotConversation:
         if self.direct_reply is not None:
             # Nothing for the LLM to do, and skipping it keeps the finished flows' state exactly as it was
             print("Replying without the LLM:", self.direct_reply)
+            self.llm_outcome = "not-needed"
             self._record_user_message(username, conversation_id, message, message_id, sent_at)
             return
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
+        self.llm_outcome = "answered"
         if updated_state is None:
             updated_state = self._fallback_state(message)
+            self.llm_outcome = "keyword-fallback"
         if updated_state is None:
             # The saved state is left as it was, so the customer can simply try again
             self.llm_failed = True
+            self.llm_outcome = "failed"
             return
         self.validate_and_correct(username, conversation_id, updated_state, message)
 
