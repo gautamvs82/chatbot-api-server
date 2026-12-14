@@ -1,3 +1,4 @@
+import functools
 import json
 import re
 import time
@@ -5,6 +6,7 @@ from datetime import datetime
 
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
+from starlette.concurrency import iterate_in_threadpool
 
 from .data_model import (
     ChangeDeliveryAddressSlots,
@@ -14,6 +16,28 @@ from .data_model import (
     TrackDeliveryDelaySlots,
 )
 from .relational_database import RelationalDatabase
+
+MODEL_NAME = "llama3.2:3b"
+
+
+@functools.lru_cache(maxsize=1)
+def get_base_llm():
+    # Created once per process and shared by all requests. Checking the model on init makes a call to Ollama, which
+    # used to happen on every request.
+    return ChatOllama(
+        model=MODEL_NAME,
+        temperature=0.0,
+        validate_model_on_init=True,
+        keep_alive="30m",
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def read_prompt(file_name):
+    # Prompts are read from disk once per process. Restart the server to pick up an edited prompt.
+    with open(file_name, "r") as prompt_file:
+        return prompt_file.read()
+
 
 # Real order ids are ORD- followed by exactly 7 digits
 ORDER_ID_PATTERN = re.compile(r"ORD-\d{7}", re.IGNORECASE)
@@ -246,13 +270,8 @@ class ChatBotConversation:
         self.relational_database = RelationalDatabase.get_instance()
         self.conversation_history = []
         self.current_chat_bot_state = ChatBotState()
-        self.model_name = "llama3.2:3b"
-        self.base_llm = ChatOllama(
-            model=self.model_name,
-            temperature=0.0,
-            validate_model_on_init=True,
-            keep_alive="30m",
-        )
+        self.model_name = MODEL_NAME
+        self.base_llm = get_base_llm()
         self.UPDATE_STATE_PROMPT_FILE_NAME = "./resources/dst_ecommerce_support_chatbot_prompt.txt"
 
     def create(self, username):
@@ -274,9 +293,7 @@ class ChatBotConversation:
 
         structured_llm = self.base_llm.with_structured_output(ChatBotState, method="json_mode")
 
-        fpr = open(self.UPDATE_STATE_PROMPT_FILE_NAME, "r")
-        system_prompt = fpr.read()
-        fpr.close()
+        system_prompt = read_prompt(self.UPDATE_STATE_PROMPT_FILE_NAME)
         conversation_history = " ".join(f"{x[0]}: {x[1]}" for x in self.conversation_history[-6:])
         state_json = self.current_chat_bot_state.model_dump_json(indent=2)
 
@@ -962,7 +979,9 @@ class ChatBotConversation:
         elif self.direct_reply is not None:
             yield self._send(username, conversation_id, self.direct_reply)
         else:
-            for event in self._generate_flow_responses(username, conversation_id):
+            # The flows call the database, the mock backends and time.sleep, which would block the event loop and
+            # every other request on this worker. Each step of the generator runs in the threadpool instead.
+            async for event in iterate_in_threadpool(self._generate_flow_responses(username, conversation_id)):
                 yield event
 
         yield self.generate_message_complete(username=username,

@@ -8,3 +8,5 @@ class Settings(BaseSettings):
     database_name: str
     user_name: str
     password: str
+    # Logs every SQL statement when true. Off by default, since it is slow under load.
+    database_echo: bool = False

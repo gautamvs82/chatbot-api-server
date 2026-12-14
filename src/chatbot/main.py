@@ -71,7 +71,8 @@ def create_conversation(request_payload: CreateConversationRequest) -> CreateCon
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error while creating a new conversation")
 
 @app.post("/api/update-conversation")
-async def update_conversation(request_payload: UpdateConversationRequest):
+# A plain def, so FastAPI runs it in the threadpool: the database and the LLM calls in it block
+def update_conversation(request_payload: UpdateConversationRequest):
     if request_payload is None or request_payload.username is None or request_payload.conversation_id is None \
             or request_payload.message_id is None or request_payload.message is None or request_payload.sent_at is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Missing parameters)")
@@ -90,7 +91,8 @@ async def update_conversation(request_payload: UpdateConversationRequest):
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Internal server error while updating conversation")
 
 @app.post("/api/close-conversation", response_model=CloseConversationResponse)
-async def close_conversation(request_payload: CloseConversationRequest) -> CloseConversationResponse:
+# A plain def, so FastAPI runs its database calls in the threadpool
+def close_conversation(request_payload: CloseConversationRequest) -> CloseConversationResponse:
     if request_payload is None or request_payload.username is None or request_payload.conversation_id is None \
             or request_payload.closed_by is None or request_payload.close_reason is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Missing parameters)")

@@ -54,7 +54,7 @@ class RelationalDatabase:
         settings = Settings()
         encoded_password = quote_plus(settings.password)
         database_url = f"postgresql+psycopg://{settings.user_name}:{encoded_password}@localhost:5432/{settings.database_name}"
-        self.engine = create_engine(database_url, echo=True)
+        self.engine = create_engine(database_url, echo=settings.database_echo)
         SQLModel.metadata.create_all(self.engine)
 
     def insert_conversation(self, username, conversation_id, created_at):
