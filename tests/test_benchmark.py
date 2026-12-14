@@ -1,9 +1,13 @@
+import argparse
 import json
+import threading
+import time
 
 import pytest
 import requests
 
-from chatbot.benchmark import FALLBACK_REPLY, TurnResult, percentile, send_message, summarize
+from chatbot.benchmark import (FALLBACK_REPLY, TurnResult, percentile, run_user, send_message, start_offsets,
+                               summarize)
 
 
 class FakeResponse:
@@ -112,3 +116,60 @@ def test_the_summary_counts_each_outcome_and_keeps_fallbacks_out_of_the_llm_late
     # What the customers waited includes the fallbacks, but not the message that got no reply
     assert summary["full_reply_all"]["max"] == 61.0
     assert summary["answered_per_minute"] == 2.0
+
+
+def test_start_times_are_spread_evenly_over_the_ramp_up():
+    assert start_offsets(4, 40) == [0.0, 10.0, 20.0, 30.0]
+    assert start_offsets(3, 0) == [0.0, 0.0, 0.0]
+
+
+class RecordingServer:
+    """Answers every call at once, and records when each message was sent."""
+
+    def __init__(self):
+        self.sent, self.conversations = [], 0
+
+    def post(self, url, json=None, **kwargs):
+        if url.endswith("/api/create-conversation"):
+            self.conversations += 1
+            return FakeJson({"conversation_id": f"conv-{self.conversations}"})
+        if url.endswith("/api/update-conversation"):
+            self.sent.append(time.monotonic())
+            return FakeResponse(lines=COMPLETE_REPLY)
+        return FakeJson({})
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class FakeJson:
+    status_code = 200
+
+    def __init__(self, body):
+        self.body = body
+
+    def json(self):
+        return self.body
+
+
+def test_a_user_waits_the_think_time_before_every_message_after_the_first(monkeypatch):
+    server, sleeps = RecordingServer(), []
+    monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
+    monkeypatch.setattr("chatbot.benchmark.time.sleep", sleeps.append)
+    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=30.0, timeout=10)
+    results = run_user(0, args, "run", threading.Barrier(1), start_offset=5.0)
+    assert len(results) == 4 and all(result.ok for result in results)
+    # The start offset, then the think time before each of the 3 later messages, including the next conversation's
+    assert sleeps == [5.0, 30.0, 0, 30.0, 30.0]
+
+
+def test_without_think_time_conversations_still_get_their_own_second(monkeypatch):
+    server, sleeps = RecordingServer(), []
+    monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
+    monkeypatch.setattr("chatbot.benchmark.time.sleep", sleeps.append)
+    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=0.0, timeout=10)
+    run_user(0, args, "run", threading.Barrier(1))
+    assert sleeps == [0.0, 1.05]

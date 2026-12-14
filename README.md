@@ -143,8 +143,13 @@ reply and for only the messages the LLM answered. It also counts the messages th
 `LLM_TIMEOUT_SECONDS` for, which the server answers from the message's keywords instead. Those replies look normal
 but are less accurate, so read the latency together with that count. The server says how it handled each message in
 the `X-Chatbot-LLM` response header: `answered`, `keyword-fallback`, `failed` or `not-needed`. Run
-`uv run python -m chatbot.benchmark --help` for the options, such as `--think-time` for the seconds a customer takes to
-type, `--conversations-per-user` for longer runs and `--output` to save the results as JSON. The conversations are
+`uv run python -m chatbot.benchmark --help` for the options. By default all customers start at once and send their
+messages back to back, which is the worst case. For a load closer to real customers, spread their start times with
+`--ramp-up`, let them pause to type with `--think-time` and give each several conversations so the load is steady:
+```bash
+uv run python -m chatbot.benchmark --concurrency 2 4 6 10 --think-time 30 --ramp-up 40 --conversations-per-user 3
+```
+`--output` saves the results as JSON. The conversations are
 saved in the database under users named `benchmark.<run id>.<user number>`.
 
 ## Troubleshooting

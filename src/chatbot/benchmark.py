@@ -1,8 +1,13 @@
 """Measures how long customers wait for replies when many of them chat at the same time.
 
 Each virtual user starts a conversation, sends a scripted customer's messages one at a time, waiting for the whole
-reply to each before sending the next, as a person would, and then closes the conversation. All users start together,
-so with --concurrency 10 there are up to 10 messages being answered at once.
+reply to each before sending the next, as a person would, and then closes the conversation. By default all users
+start together, so with --concurrency 10 there are up to 10 messages being answered at once. Real customers arrive
+spread out and pause to type: --ramp-up spreads the users' start times over that many seconds, and --think-time
+makes each user wait that long before each of their messages after the first, also before a new conversation.
+For a steady load, give each user several conversations, for example:
+
+    uv run python -m chatbot.benchmark --concurrency 2 4 6 10 --think-time 30 --ramp-up 40 --conversations-per-user 3
 
 Start the server first, without --reload, then from the project root:
 
@@ -118,14 +123,24 @@ def send_message(session, url, username, conversation_id, message, timeout, resu
         result.error = f"{type(error).__name__}: {error}"
 
 
-def run_user(user, args, run_id, start_barrier):
+def start_offsets(concurrency, ramp_up):
+    """When each user starts, in seconds after the first: spread evenly over the ramp-up."""
+    return [user * ramp_up / concurrency for user in range(concurrency)]
+
+
+def run_user(user, args, run_id, start_barrier, start_offset=0.0):
     """One customer: their conversations, one message at a time. Returns a TurnResult per message."""
     results = []
     username = f"benchmark.{run_id}.{user}"
     rng = random.Random(f"{run_id}-{user}")
+    sent_any = False
     with requests.Session() as session:
         start_barrier.wait()
+        time.sleep(start_offset)
         for conversation in range(args.conversations_per_user):
+            if conversation:
+                # Conversation ids have one second resolution, so a user's next conversation needs a new second
+                time.sleep(max(1.05 - args.think_time, 0))
             try:
                 response = session.post(f"{args.url}/api/create-conversation",
                                         json={"username": username, "channel": "benchmark"}, timeout=args.timeout)
@@ -141,29 +156,30 @@ def run_user(user, args, run_id, start_barrier):
             values = {"order_id": "ORD-%07d" % rng.randrange(1000000, 9999999), "house": rng.randrange(1, 200),
                       "pin": rng.randrange(400001, 411999)}
             for index, template in enumerate(script):
+                if sent_any and args.think_time:
+                    time.sleep(args.think_time)
                 result = TurnResult(user, conversation, index)
                 send_message(session, args.url, username, conversation_id, template.format(**values), args.timeout,
                              result)
                 results.append(result)
-                if args.think_time and index < len(script) - 1:
-                    time.sleep(args.think_time)
+                sent_any = True
             try:
                 session.post(f"{args.url}/api/close-conversation", timeout=args.timeout, json={
                     "username": username, "conversation_id": conversation_id,
                     "closed_by": "benchmark", "close_reason": "Benchmark finished"})
             except requests.RequestException:
                 pass
-            # Conversation ids have one second resolution, so a user's next conversation gets a new one
-            time.sleep(1.05)
     return results
 
 
 def run_level(concurrency, args):
     run_id = f"{datetime.now().strftime('%Y%m%d%H%M%S')}-c{concurrency}"
     start_barrier = threading.Barrier(concurrency)
+    offsets = start_offsets(concurrency, args.ramp_up)
     started = time.perf_counter()
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futures = [pool.submit(run_user, user, args, run_id, start_barrier) for user in range(concurrency)]
+        futures = [pool.submit(run_user, user, args, run_id, start_barrier, offsets[user])
+                   for user in range(concurrency)]
         results = [result for future in futures for result in future.result()]
     return summarize(concurrency, results, time.perf_counter() - started)
 
@@ -271,6 +287,9 @@ def main(argv=None):
                         help="conversations each customer has, one after the other (default: %(default)s)")
     parser.add_argument("--think-time", type=float, default=0.0,
                         help="seconds a customer takes to type the next message (default: %(default)s)")
+    parser.add_argument("--ramp-up", type=float, default=0.0,
+                        help="seconds over which the customers' start times are spread evenly, instead of all "
+                             "starting at once (default: %(default)s)")
     parser.add_argument("--timeout", type=float, default=300.0,
                         help="seconds to wait for a reply before counting it as an error (default: %(default)s)")
     parser.add_argument("--pause", type=float, default=10.0,
