@@ -21,6 +21,9 @@ from the server's X-Chatbot-LLM header: when the LLM fails or takes longer than 
 replies from the message's keywords instead ("keyword fallback"), which looks like any other reply but is less
 accurate, or with "Sorry, I couldn't process that" when that doesn't work either ("failed").
 
+--scenario no-llm sends only messages the server answers without the LLM ("Ok, thanks", "Bye"), which measures
+what the API servers and the database can take, without the LLM's limit hiding it.
+
 The conversations are saved in the database under users named benchmark.<run id>.<user number>.
 """
 import argparse
@@ -45,7 +48,7 @@ ANSWERED, KEYWORD_FALLBACK, FAILED = "answered", "keyword-fallback", "failed"
 # Customers' messages, one list per conversation. Each message needs the LLM: closing messages such as "Thanks" are
 # answered without it, so they would make the latency look better than it is. {order_id} and {pin} differ per
 # conversation, so the prompts aren't all the same.
-SCRIPTS = [
+LLM_SCRIPTS = [
     ["I want to change the delivery address of my order",
      "The order is {order_id} and the new address is {house} Park Street, Pune {pin}"],
     ["My order {order_id} is delayed, where is it ?",
@@ -55,6 +58,11 @@ SCRIPTS = [
     ["I haven't received the cashback for my order",
      "The order id is {order_id}"],
 ]
+# Messages answered without the LLM, for measuring the API servers and the database on their own
+NO_LLM_SCRIPTS = [
+    ["Ok, thanks", "Thank you, bye"],
+]
+SCENARIOS = {"llm": LLM_SCRIPTS, "no-llm": NO_LLM_SCRIPTS}
 
 
 @dataclass
@@ -138,9 +146,6 @@ def run_user(user, args, run_id, start_barrier, start_offset=0.0):
         start_barrier.wait()
         time.sleep(start_offset)
         for conversation in range(args.conversations_per_user):
-            if conversation:
-                # Conversation ids have one second resolution, so a user's next conversation needs a new second
-                time.sleep(max(1.05 - args.think_time, 0))
             try:
                 response = session.post(f"{args.url}/api/create-conversation",
                                         json={"username": username, "channel": "benchmark"}, timeout=args.timeout)
@@ -152,7 +157,8 @@ def run_user(user, args, run_id, start_barrier, start_offset=0.0):
                                           error=f"create-conversation HTTP {response.status_code}"))
                 continue
             conversation_id = response.json()["conversation_id"]
-            script = SCRIPTS[(user + conversation) % len(SCRIPTS)]
+            scripts = SCENARIOS[args.scenario]
+            script = scripts[(user + conversation) % len(scripts)]
             values = {"order_id": "ORD-%07d" % rng.randrange(1000000, 9999999), "house": rng.randrange(1, 200),
                       "pin": rng.randrange(400001, 411999)}
             for index, template in enumerate(script):
@@ -238,18 +244,19 @@ def print_report(summaries):
     print()
     _print_latency("What customers waited, from sending a message, for every reply:",
                    summaries, "first_reply_all", "full_reply_all")
-    _print_latency("Only the messages the LLM answered (keyword fallbacks and failures left out):",
+    _print_latency("Only the answered messages (keyword fallbacks and failures left out):",
                    summaries, "first_reply", "full_reply")
-    header = f"{'users':>5} {'messages':>9} {'LLM ok':>7} {'keywords':>9} {'failed':>7} {'errors':>7} " \
-             f"{'LLM ok/min':>11} {'took':>7}"
+    header = f"{'users':>5} {'messages':>9} {'answered':>9} {'keywords':>9} {'failed':>7} {'errors':>7} " \
+             f"{'answered/min':>13} {'took':>7}"
     print(header)
     print("-" * len(header))
     for summary in summaries:
-        print(f"{summary['concurrency']:>5} {summary['messages']:>9} {summary['answered']:>7} "
+        print(f"{summary['concurrency']:>5} {summary['messages']:>9} {summary['answered']:>9} "
               f"{summary['keyword_fallbacks']:>9} {summary['failed']:>7} {summary['errors']:>7} "
-              f"{summary['answered_per_minute']:>11.1f} {summary['wall_seconds']:>6.0f}s")
-    print("  LLM ok: answered by the LLM. keywords: the LLM failed or timed out and the reply came from the message's"
-          " keywords. failed: the customer was asked to try again. errors: no reply (HTTP error, 409 or no response).")
+              f"{summary['answered_per_minute']:>13.1f} {summary['wall_seconds']:>6.0f}s")
+    print("  answered: by the LLM, or without it for messages that don't need it. keywords: the LLM failed or timed"
+          " out and the reply came from the message's keywords. failed: the customer was asked to try again."
+          " errors: no reply (HTTP error, 409 or no response).")
     for summary in summaries:
         for example in summary["error_examples"]:
             print(f"  {summary['concurrency']} users, error: {example}")
@@ -262,7 +269,7 @@ def print_report(summaries):
             print(line + f"none of the {messages} messages got a reply.")
             continue
         line += (f"a customer waits about {_format(waited['p50'])} for a reply, and 1 in 20 waits more than "
-                 f"{_format(waited['p95'])}. The LLM answered {answered} of {messages} messages")
+                 f"{_format(waited['p95'])}. {answered} of {messages} messages were answered without a fallback")
         if answered:
             line += f", in about {_format(summary['full_reply']['p50'])}"
         print(line + ".")
@@ -287,6 +294,9 @@ def main(argv=None):
                         help="conversations each customer has, one after the other (default: %(default)s)")
     parser.add_argument("--think-time", type=float, default=0.0,
                         help="seconds a customer takes to type the next message (default: %(default)s)")
+    parser.add_argument("--scenario", choices=sorted(SCENARIOS), default="llm",
+                        help="llm: messages that need the LLM. no-llm: messages answered without it, to measure the "
+                             "API servers and the database on their own (default: %(default)s)")
     parser.add_argument("--ramp-up", type=float, default=0.0,
                         help="seconds over which the customers' start times are spread evenly, instead of all "
                              "starting at once (default: %(default)s)")

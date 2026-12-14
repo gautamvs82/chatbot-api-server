@@ -119,3 +119,11 @@ def test_two_messages_sent_at_once_are_processed_one_after_the_other(chat):
     expected = ([("User", "My promo code SAVE10 is not working")] + [("System", reply) for reply in first_replies] +
                 [("User", "Thanks")] + [("System", reply) for reply in second_replies])
     assert history == expected
+
+
+def test_server_processes_starting_together_can_all_create_the_tables(database):
+    # Each server process creates any missing tables when it starts. The advisory lock makes them take turns.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for future in [pool.submit(database.create_tables) for _ in range(8)]:
+            future.result()
+    assert database.is_reachable()

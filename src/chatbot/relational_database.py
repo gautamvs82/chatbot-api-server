@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional, Annotated, Union, Literal
 
-from sqlalchemy import Column, DateTime, ForeignKeyConstraint, Index, delete, func
+from sqlalchemy import Column, DateTime, ForeignKeyConstraint, Index, delete, func, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import URL
 from sqlmodel import create_engine, SQLModel, Field, JSON, Session, select
@@ -109,9 +109,28 @@ class RelationalDatabase:
         database_url = URL.create("postgresql+psycopg", username=settings.user_name, password=settings.password,
                                   host=settings.database_host, port=settings.database_port,
                                   database=settings.database_name)
+        # None turns psycopg's prepared statements off, see Settings.database_prepared_statements
+        connect_args = {} if settings.database_prepared_statements else {"prepare_threshold": None}
         self.engine = create_engine(database_url, echo=settings.database_echo, pool_size=settings.database_pool_size,
-                                    max_overflow=settings.database_max_overflow, pool_pre_ping=True)
-        SQLModel.metadata.create_all(self.engine)
+                                    max_overflow=settings.database_max_overflow, pool_pre_ping=True,
+                                    connect_args=connect_args)
+        self.create_tables()
+
+    # Any number, as long as nothing else uses it as an advisory lock key on this database
+    CREATE_TABLES_LOCK_KEY = 7_315_006_421
+
+    def create_tables(self):
+        # Every server process does this when it starts. Without the lock, processes starting together can both try
+        # to create a missing table, and one of them fails. The lock lasts until the transaction ends, so it also
+        # works through PgBouncer in transaction mode.
+        with self.engine.begin() as connection:
+            connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": self.CREATE_TABLES_LOCK_KEY})
+            SQLModel.metadata.create_all(connection)
+
+    def is_reachable(self):
+        with self.engine.connect() as connection:
+            connection.execute(text("SELECT 1"))
+        return True
 
     def insert_conversation(self, username, conversation_id, created_at):
         try:

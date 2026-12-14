@@ -2,6 +2,7 @@ import functools
 import json
 import re
 import time
+import uuid
 from datetime import datetime
 
 from langchain_core.messages import HumanMessage, SystemMessage
@@ -283,13 +284,29 @@ class ChatBotConversation:
         self.relational_database = RelationalDatabase.get_instance()
         self.conversation_history = []
         self.current_chat_bot_state = ChatBotState()
-        self.base_llm = get_base_llm()
         self.UPDATE_STATE_PROMPT_FILE_NAME = UPDATE_STATE_PROMPT_FILE_NAME
+
+    # Set by tests to a fake model
+    _base_llm = None
+
+    @property
+    def base_llm(self):
+        # Only made when a message needs the LLM, since making it calls the LLM server to check the model. Creating,
+        # closing and other requests then keep working while the LLM server is down.
+        if self._base_llm is None:
+            self._base_llm = get_base_llm()
+        return self._base_llm
+
+    @base_llm.setter
+    def base_llm(self, llm):
+        self._base_llm = llm
 
     def create(self, username):
         now = datetime.now()
         dt_formatted = now.strftime("%Y%m%d%H%M%S")
-        conversation_id = f"CONV#{dt_formatted}"
+        # The random part keeps ids unique when a user starts two conversations in the same second, such as a retry
+        # that reaches another server
+        conversation_id = f"CONV#{dt_formatted}-{uuid.uuid4().hex[:12]}"
         created_at = now.strftime("%Y-%m-%dT%H:%M:%SZ")
         if self.relational_database.insert_conversation(username, conversation_id, created_at):
             return conversation_id
@@ -302,8 +319,6 @@ class ChatBotConversation:
     def update_chat_bot_state(self, username, conversation_id, user_message, message_id, sent_at):
         print("Current state:", self.current_chat_bot_state.model_dump_json(indent=2))
         print("Processing message:", user_message)
-
-        structured_llm = self.base_llm.with_structured_output(ChatBotState, method="json_mode")
 
         system_prompt = read_prompt(self.UPDATE_STATE_PROMPT_FILE_NAME)
         conversation_history = " ".join(f"{x[0]}: {x[1]}" for x in self.conversation_history[-6:])
@@ -326,6 +341,8 @@ class ChatBotConversation:
                 SystemMessage(content=system_prompt),
                 HumanMessage(content=human_message)
             ]
+            # Inside the try, so an unreachable LLM server gets the same fallback as a failed call
+            structured_llm = self.base_llm.with_structured_output(ChatBotState, method="json_mode")
 
             # 4. Invoke local model and return instantiated Pydantic object
             llm_settings = get_llm_settings()

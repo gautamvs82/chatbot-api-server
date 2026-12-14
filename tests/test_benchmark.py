@@ -6,8 +6,8 @@ import time
 import pytest
 import requests
 
-from chatbot.benchmark import (FALLBACK_REPLY, TurnResult, percentile, run_user, send_message, start_offsets,
-                               summarize)
+from chatbot.benchmark import (FALLBACK_REPLY, LLM_SCRIPTS, NO_LLM_SCRIPTS, TurnResult, percentile, run_user,
+                               send_message, start_offsets, summarize)
 
 
 class FakeResponse:
@@ -127,7 +127,7 @@ class RecordingServer:
     """Answers every call at once, and records when each message was sent."""
 
     def __init__(self):
-        self.sent, self.conversations = [], 0
+        self.sent, self.messages, self.conversations = [], [], 0
 
     def post(self, url, json=None, **kwargs):
         if url.endswith("/api/create-conversation"):
@@ -135,6 +135,7 @@ class RecordingServer:
             return FakeJson({"conversation_id": f"conv-{self.conversations}"})
         if url.endswith("/api/update-conversation"):
             self.sent.append(time.monotonic())
+            self.messages.append(json["message"])
             return FakeResponse(lines=COMPLETE_REPLY)
         return FakeJson({})
 
@@ -159,17 +160,22 @@ def test_a_user_waits_the_think_time_before_every_message_after_the_first(monkey
     server, sleeps = RecordingServer(), []
     monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
     monkeypatch.setattr("chatbot.benchmark.time.sleep", sleeps.append)
-    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=30.0, timeout=10)
+    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=30.0, timeout=10,
+                              scenario="llm")
     results = run_user(0, args, "run", threading.Barrier(1), start_offset=5.0)
     assert len(results) == 4 and all(result.ok for result in results)
     # The start offset, then the think time before each of the 3 later messages, including the next conversation's
-    assert sleeps == [5.0, 30.0, 0, 30.0, 30.0]
+    assert sleeps == [5.0, 30.0, 30.0, 30.0]
 
 
-def test_without_think_time_conversations_still_get_their_own_second(monkeypatch):
-    server, sleeps = RecordingServer(), []
+@pytest.mark.parametrize("scenario, scripts", [("llm", LLM_SCRIPTS), ("no-llm", NO_LLM_SCRIPTS)])
+def test_the_scenario_picks_the_messages(monkeypatch, scenario, scripts):
+    server = RecordingServer()
     monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
-    monkeypatch.setattr("chatbot.benchmark.time.sleep", sleeps.append)
-    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=0.0, timeout=10)
+    monkeypatch.setattr("chatbot.benchmark.time.sleep", lambda _: None)
+    args = argparse.Namespace(url="http://server", conversations_per_user=1, think_time=0.0, timeout=10,
+                              scenario=scenario)
     run_user(0, args, "run", threading.Barrier(1))
-    assert sleeps == [0.0, 1.05]
+    # The first message of each script has no order id or address to fill in
+    assert server.messages[0] == scripts[0][0]
+    assert len(server.messages) == len(scripts[0])

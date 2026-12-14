@@ -77,11 +77,52 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    `--reload` restarts the server whenever a file changes, which is handy while testing. Without it, stop the server
    (Ctrl+C) and start it again after switching branches or pulling, as it keeps running the code it started with.
 
-The frontend is expected at `http://localhost:5173` (see the CORS settings in `src/chatbot/main.py`).
+The frontend is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
+separated by commas.
 
 Messages in the same conversation are processed one at a time, also across several server processes. A message sent
 while the previous one is still being answered waits for it, and gets `409 Conflict` if it waits longer than
 `TURN_LOCK_WAIT_SECONDS`.
+
+## Running with Docker Compose
+
+`compose.yaml` runs the API the way it would be deployed: nginx in front of several API containers, each running
+several server processes, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on this
+machine.
+```bash
+docker compose up --build -d
+curl http://localhost:8080/readyz        # {"status":"ready","database":"ok"}
+```
+The API is then at `http://localhost:8080`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
+for example `CHATBOT_API_REPLICAS=4 docker compose up -d` (then `docker compose restart nginx`, which only looks up the
+API containers when it starts):
+
+| Variable | Default | |
+|---|---|---|
+| `CHATBOT_API_REPLICAS` | `2` | API containers |
+| `CHATBOT_API_WORKERS` | `2` | server processes in each API container |
+| `CHATBOT_PORT` | `8080` | port of the load balancer |
+| `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
+| `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
+| `CHATBOT_DB_NAME`, `CHATBOT_DB_USER`, `CHATBOT_DB_PASSWORD` | `chatbot` | the database in the `postgres` container |
+| `CHATBOT_CORS_ALLOWED_ORIGINS` | `http://localhost:5173,https://localhost:5173` | frontend URLs, separated by commas |
+
+- **Ollama must accept connections from containers.** By default it listens on `127.0.0.1` only, which containers
+  can't reach. Run it with `OLLAMA_HOST=0.0.0.0` (for the systemd service: `sudo systemctl edit ollama`, add
+  `Environment="OLLAMA_HOST=0.0.0.0"` under `[Service]`, then `sudo systemctl restart ollama`), and make sure a
+  firewall keeps port 11434 from the rest of the network. Docker Desktop reaches it without this. Without the LLM the
+  API still works: messages are answered from their keywords.
+- **The database is separate from the one in `.env`**, and is kept in the `postgres-data` volume.
+  `docker compose down -v` deletes it.
+- **Health checks:** `GET /healthz` answers while the process runs, and `GET /readyz` answers 200 only while the
+  database is reachable, for a load balancer or Kubernetes.
+- **Several server processes are safe:** each message in a conversation waits for the previous one through the turn
+  lock in the database, and the processes take turns creating missing tables when they start.
+- **PgBouncer** shares a few PostgreSQL connections between all the server processes, a transaction at a time. Behind
+  it, or any pooler in transaction mode, set `DATABASE_PREPARED_STATEMENTS=false`, as `compose.yaml` does.
+- **Outside Compose:** `CORS_ALLOWED_ORIGINS` sets the frontend URLs, `WEB_CONCURRENCY` the number of server
+  processes for `uvicorn` (without `--reload`), and a load balancer must pass streamed replies on without buffering
+  them, as `deploy/nginx/nginx.conf` does.
 
 ## The LLM
 
@@ -149,7 +190,8 @@ messages back to back, which is the worst case. For a load closer to real custom
 ```bash
 uv run python -m chatbot.benchmark --concurrency 2 4 6 10 --think-time 30 --ramp-up 40 --conversations-per-user 3
 ```
-`--output` saves the results as JSON. The conversations are
+`--output` saves the results as JSON. `--scenario no-llm` sends only messages that are answered without the LLM,
+which measures what the API servers and the database can take without the LLM's limit hiding it. The conversations are
 saved in the database under users named `benchmark.<run id>.<user number>`.
 
 ## Troubleshooting

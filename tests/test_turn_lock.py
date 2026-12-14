@@ -114,3 +114,26 @@ def test_the_header_says_how_the_message_was_handled(database, message, llm_erro
         response = post_message(client, message)
     assert response.status_code == 200
     assert response.headers["X-Chatbot-LLM"] == outcome
+
+
+def unreachable_llm():
+    raise ConnectionError("Failed to connect to Ollama")
+
+
+def test_a_conversation_can_be_created_while_the_llm_server_is_down(database, monkeypatch):
+    monkeypatch.setattr(chatbot_conversation, "get_base_llm", unreachable_llm)
+    database.insert_conversation.side_effect = lambda _user, conversation_id, _at: conversation_id
+    database.get_conversation_status.return_value = {"status": "open", "created_at": "2026-12-14T10:00:00Z"}
+    with TestClient(app) as client:
+        response = client.post("/api/create-conversation", json={"username": "user", "channel": "chat"})
+    assert response.status_code == 200
+
+
+@pytest.mark.parametrize("message, outcome", [("Where is my order ORD-1000001 ?", "keyword-fallback"),
+                                              ("Hello there", "failed")])
+def test_a_message_falls_back_while_the_llm_server_is_down(database, monkeypatch, message, outcome):
+    monkeypatch.setattr(chatbot_conversation, "get_base_llm", unreachable_llm)
+    with TestClient(app) as client:
+        response = post_message(client, message)
+    assert response.status_code == 200
+    assert response.headers["X-Chatbot-LLM"] == outcome

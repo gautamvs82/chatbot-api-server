@@ -2,6 +2,7 @@ import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, status
+from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
@@ -9,7 +10,9 @@ from starlette.background import BackgroundTask
 import uvicorn
 
 from .chatbot_conversation import ChatBotConversation, warm_up_llm
+from .config import ServerSettings
 from .llm import get_llm_settings
+from .relational_database import RelationalDatabase
 
 
 def _warm_up_llm_in_background():
@@ -33,11 +36,30 @@ app = FastAPI(title="Chatbot API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "https://localhost:5173"], # Your frontend URL
+    allow_origins=ServerSettings().cors_allowed_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.get("/healthz")
+def health():
+    # For a load balancer or Kubernetes liveness check: the process is up and serving requests
+    return {"status": "ok"}
+
+
+@app.get("/readyz")
+def ready():
+    # For a readiness check: the server can reach the database, so it can take conversations. The LLM isn't checked,
+    # since a turn falls back to the message's keywords without it.
+    try:
+        RelationalDatabase.get_instance().is_reachable()
+    except Exception as e:
+        print("Readiness check failed:", e)
+        return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            content={"status": "unavailable", "database": "unreachable"})
+    return {"status": "ready", "database": "ok"}
+
 
 class CreateConversationRequest(BaseModel):
     username: str
