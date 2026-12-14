@@ -6,7 +6,7 @@ from datetime import datetime
 
 from langchain_core.messages import HumanMessage, SystemMessage
 import anyio
-from langchain_ollama import ChatOllama
+from langchain_core.callbacks import UsageMetadataCallbackHandler
 from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from .data_model import (
@@ -16,21 +16,27 @@ from .data_model import (
     TaskStatus,
     TrackDeliveryDelaySlots,
 )
+from .llm import LlmDeadline, create_llm, get_llm_settings, log_token_usage
 from .relational_database import RelationalDatabase
 
-MODEL_NAME = "llama3.2:3b"
+UPDATE_STATE_PROMPT_FILE_NAME = "./resources/dst_ecommerce_support_chatbot_prompt.txt"
 
 
 @functools.lru_cache(maxsize=1)
 def get_base_llm():
-    # Created once per process and shared by all requests. Checking the model on init makes a call to Ollama, which
-    # used to happen on every request.
-    return ChatOllama(
-        model=MODEL_NAME,
-        temperature=0.0,
-        validate_model_on_init=True,
-        keep_alive="30m",
-    )
+    # Created once per process and shared by all requests, from the LLM_* settings
+    return create_llm(get_llm_settings())
+
+
+def warm_up_llm():
+    """Sends the system prompt to the model once, so it is loaded and has the prompt cached before the first turn."""
+    settings = get_llm_settings()
+    get_base_llm()
+    # Same settings as the turns, so Ollama keeps the model loaded as it is, but with a one token reply
+    llm = create_llm(settings, max_output_tokens=1)
+    started = time.monotonic()
+    llm.invoke([SystemMessage(content=read_prompt(UPDATE_STATE_PROMPT_FILE_NAME)), HumanMessage(content="Hi")])
+    print("LLM warmed up in %.1fs" % (time.monotonic() - started))
 
 
 @functools.lru_cache(maxsize=None)
@@ -273,9 +279,8 @@ class ChatBotConversation:
         self.relational_database = RelationalDatabase.get_instance()
         self.conversation_history = []
         self.current_chat_bot_state = ChatBotState()
-        self.model_name = MODEL_NAME
         self.base_llm = get_base_llm()
-        self.UPDATE_STATE_PROMPT_FILE_NAME = "./resources/dst_ecommerce_support_chatbot_prompt.txt"
+        self.UPDATE_STATE_PROMPT_FILE_NAME = UPDATE_STATE_PROMPT_FILE_NAME
 
     def create(self, username):
         now = datetime.now()
@@ -319,7 +324,13 @@ class ChatBotConversation:
             ]
 
             # 4. Invoke local model and return instantiated Pydantic object
-            updated_state: ChatBotState = structured_llm.invoke(messages)
+            llm_settings = get_llm_settings()
+            usage = UsageMetadataCallbackHandler()
+            deadline = LlmDeadline(llm_settings.timeout_seconds)
+            try:
+                updated_state: ChatBotState = structured_llm.invoke(messages, config={"callbacks": [usage, deadline]})
+            finally:
+                log_token_usage(usage.usage_metadata, llm_settings)
         except Exception as e:
             # The model can abort or return invalid output. The customer's message is still recorded below.
             print("LLM failed to process the message:", e)

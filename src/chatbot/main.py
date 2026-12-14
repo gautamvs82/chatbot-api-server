@@ -1,3 +1,6 @@
+import threading
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -5,9 +8,28 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 import uvicorn
 
-from .chatbot_conversation import ChatBotConversation
+from .chatbot_conversation import ChatBotConversation, warm_up_llm
+from .llm import get_llm_settings
 
-app = FastAPI(title="Chatbot API")
+
+def _warm_up_llm_in_background():
+    # In a thread, so the server takes requests while the model loads. A turn that arrives first just waits for it.
+    def warm_up():
+        try:
+            warm_up_llm()
+        except Exception as e:
+            print("LLM warm-up failed, the first turn will load the model instead:", e)
+    threading.Thread(target=warm_up, name="llm-warm-up", daemon=True).start()
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    if get_llm_settings().warm_up:
+        _warm_up_llm_in_background()
+    yield
+
+
+app = FastAPI(title="Chatbot API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 
 import chatbot.chatbot_conversation as chatbot_conversation
 from chatbot.data_model import ChatBotState
+from chatbot.llm import LlmSettings
 from chatbot.main import app
 
 TOKEN = "lock-token"
@@ -24,6 +25,9 @@ def database(monkeypatch):
     llm = MagicMock()
     llm.with_structured_output.return_value.invoke.return_value = ChatBotState()
     monkeypatch.setattr(chatbot_conversation, "get_base_llm", lambda: llm)
+    monkeypatch.setattr(chatbot_conversation, "get_llm_settings", lambda: LlmSettings(_env_file=None, warm_up=False))
+    # Starting the app would otherwise warm up the real model
+    monkeypatch.setattr("chatbot.main.get_llm_settings", lambda: LlmSettings(_env_file=None, warm_up=False))
     monkeypatch.setattr(chatbot_conversation.time, "sleep", lambda _: None)
     return database
 

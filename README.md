@@ -83,6 +83,53 @@ Messages in the same conversation are processed one at a time, also across sever
 while the previous one is still being answered waits for it, and gets `409 Conflict` if it waits longer than
 `TURN_LOCK_WAIT_SECONDS`.
 
+## The LLM
+
+The server sends each customer message, with the conversation's state, to the model in one call. It reads these
+optional settings from `.env`, shown with their defaults:
+```
+LLM_PROVIDER=ollama            # or openai, for an OpenAI-compatible server such as vLLM, SGLang, TGI or llama-server
+LLM_MODEL=llama3.2:3b
+LLM_BASE_URL=                  # empty: OLLAMA_HOST or http://localhost:11434. For openai, the /v1 URL
+LLM_API_KEY=not-needed         # only for openai
+LLM_TIMEOUT_SECONDS=60         # whole call, queue included. Keep it below TURN_LOCK_SECONDS
+LLM_MAX_OUTPUT_TOKENS=600      # a reply is about 200 to 300 tokens
+LLM_CONTEXT_TOKENS=4096        # only for ollama: prompt and reply together
+LLM_KEEP_ALIVE=30m             # only for ollama
+LLM_WARM_UP=true               # load the model and the system prompt when the server starts
+```
+A call that times out or fails falls back to the keywords in the message, as before. Each call logs its token counts,
+with a warning if the prompt may not have fit in the context window or the reply was cut off.
+
+### Ollama
+
+- **Context window.** The system prompt is about 3,100 tokens, so a turn uses about 3,500 tokens of prompt and 300 of
+  reply. Ollama silently drops part of a prompt that doesn't fit, so look out for the context window warning in the
+  log. A bigger `LLM_CONTEXT_TOKENS` takes more GPU memory. On a 4 GB GTX 1650, 4096 fits on the GPU, while with 8192
+  part of the model moves to the CPU and replies take twice as long.
+- **Parallel requests.** Ollama answers `OLLAMA_NUM_PARALLEL` requests at a time and queues the rest. Each parallel
+  request needs its own context window of GPU memory, so the same limit applies: on a 4 GB GPU, keep it at 1.
+  `OLLAMA_FLASH_ATTENTION=1` with `OLLAMA_KV_CACHE_TYPE=q8_0` halves that memory, which may leave room for a second
+  one (not tested here). These are settings of the Ollama server, not of this project.
+- **Speed.** Ollama keeps the system prompt cached between turns, so reading the prompt takes well under a second.
+  Most of a turn, about 8 to 12 seconds on a GTX 1650, is spent generating the reply.
+
+### vLLM, or another OpenAI-compatible server
+
+For more than a few conversations at a time, a server that batches requests together answers many more of them on the
+same GPU. For example, on a machine with a GPU:
+```bash
+vllm serve meta-llama/Llama-3.2-3B-Instruct --max-model-len 8192
+```
+and in `.env`:
+```
+LLM_PROVIDER=openai
+LLM_BASE_URL=http://<gpu host>:8000/v1
+LLM_MODEL=meta-llama/Llama-3.2-3B-Instruct
+```
+It caches the shared system prompt by itself. This is a different build of the model than Ollama's, so run the
+integration tests against it before switching. They still check that Ollama has `llama3.2:3b`, and skip without it.
+
 ## Troubleshooting
 
 - **The server still behaves like the old code.** Check that only one server is running and that it was started from
@@ -91,5 +138,8 @@ while the previous one is still being answered waits for it, and gets `409 Confl
   port 5090.
 - **An existing conversation shows up as closed, or without its earlier messages.** The database still has them in the
   old JSON columns. Run `uv run python -m chatbot.migrate_json_columns`.
+- **Replies are slow, or turns fall back to keywords with "The LLM was still replying after 60s".** The model is
+  overloaded or partly running on the CPU. Check `ollama ps`: the PROCESSOR column should say 100% GPU. Look for the
+  context window warning, and see [The LLM](#the-llm).
 - **`pip: command not found` after `uv sync`.** This is expected: use `uv run ...` to run commands in the project's
   environment, or `uv pip ...` for pip commands.

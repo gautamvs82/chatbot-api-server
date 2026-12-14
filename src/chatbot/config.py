@@ -2,7 +2,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env")
+    # .env also holds the LLM_* settings, read by chatbot.llm.LlmSettings
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_host: str
     database_port: int = 5432

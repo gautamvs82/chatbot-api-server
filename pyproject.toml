@@ -20,6 +20,7 @@ dependencies = [
     "langchain-classic>=1.0.8",
     "langchain-core>=1.6.2",
     "langchain-ollama>=1.1.0",
+    "langchain-openai==1.6.2",
     "langgraph>=1.2.11",
     "langsmith>=0.12.6",
     "pandas>=2.3.3",
