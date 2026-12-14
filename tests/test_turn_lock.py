@@ -29,11 +29,13 @@ def database(monkeypatch):
     # Starting the app would otherwise warm up the real model
     monkeypatch.setattr("chatbot.main.get_llm_settings", lambda: LlmSettings(_env_file=None, warm_up=False))
     monkeypatch.setattr(chatbot_conversation.time, "sleep", lambda _: None)
+    database.llm = llm
     return database
 
 
-def post_message(client):
-    with client.stream("POST", "/api/update-conversation", json=PAYLOAD) as response:
+def post_message(client, message=None):
+    payload = {**PAYLOAD, "message": message} if message else PAYLOAD
+    with client.stream("POST", "/api/update-conversation", json=payload) as response:
         response.read()
         return response
 
@@ -96,3 +98,19 @@ def test_a_failed_release_does_not_fail_the_turn(database):
     conversation.lock_turn("user", "conv")
     conversation.unlock_turn("user", "conv")
     assert conversation.turn_lock_token is None
+
+
+@pytest.mark.parametrize("message, llm_error, outcome", [
+    ("Where is my order ORD-1000001 ?", None, "answered"),
+    # The message names a flow, so its keywords are enough
+    ("Where is my order ORD-1000001 ?", TimeoutError("The LLM was still replying after 60s"), "keyword-fallback"),
+    ("Hello there", TimeoutError("The LLM was still replying after 60s"), "failed"),
+    ("Ok, thanks", None, "not-needed"),
+])
+def test_the_header_says_how_the_message_was_handled(database, message, llm_error, outcome):
+    if llm_error:
+        database.llm.with_structured_output.return_value.invoke.side_effect = llm_error
+    with TestClient(app) as client:
+        response = post_message(client, message)
+    assert response.status_code == 200
+    assert response.headers["X-Chatbot-LLM"] == outcome

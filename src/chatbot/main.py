@@ -117,7 +117,9 @@ def update_conversation(request_payload: UpdateConversationRequest):
         return EventSourceResponse(
             chatbot_conversation.generate_responses(request_payload.username, request_payload.conversation_id),
             background=BackgroundTask(chatbot_conversation.unlock_turn, request_payload.username,
-                                      request_payload.conversation_id))
+                                      request_payload.conversation_id),
+            # How the message was handled, for monitoring and benchmarks. See ChatBotConversation.llm_outcome.
+            headers={"X-Chatbot-LLM": chatbot_conversation.llm_outcome or "unknown"})
     except HTTPException as e:
         print("Exception while updating conversation: ", e)
         raise HTTPException(status_code=e.status_code, detail=e.detail)

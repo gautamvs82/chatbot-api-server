@@ -260,6 +260,10 @@ def normalize_address(text):
 class ChatBotConversation:
     # Set when the LLM couldn't process the current message
     llm_failed = False
+    # How the current message was handled: "answered" by the LLM, "keyword-fallback" when the LLM failed and the
+    # message's keywords were used instead, "failed" when neither worked, or "not-needed" for a direct reply. Sent to
+    # the client in the X-Chatbot-LLM header, since a keyword fallback otherwise looks like any other reply.
+    llm_outcome = None
     # Set when the current message is answered without the LLM, e.g. "Ok, thanks" or "That's too late"
     direct_reply = None
     # Set when the customer sounds frustrated, so the flow's replies start with an apology
@@ -1079,14 +1083,18 @@ class ChatBotConversation:
         if self.direct_reply is not None:
             # Nothing for the LLM to do, and skipping it keeps the finished flows' state exactly as it was
             print("Replying without the LLM:", self.direct_reply)
+            self.llm_outcome = "not-needed"
             self._record_user_message(username, conversation_id, message, message_id, sent_at)
             return
         updated_state = self.update_chat_bot_state(username, conversation_id, message, message_id, sent_at)
+        self.llm_outcome = "answered"
         if updated_state is None:
             updated_state = self._fallback_state(message)
+            self.llm_outcome = "keyword-fallback"
         if updated_state is None:
             # The saved state is left as it was, so the customer can simply try again
             self.llm_failed = True
+            self.llm_outcome = "failed"
             return
         self.validate_and_correct(username, conversation_id, updated_state, message)
 

@@ -130,6 +130,23 @@ LLM_MODEL=meta-llama/Llama-3.2-3B-Instruct
 It caches the shared system prompt by itself. This is a different build of the model than Ollama's, so run the
 integration tests against it before switching. They still check that Ollama has `llama3.2:3b`, and skip without it.
 
+## Benchmarking
+
+`chatbot.benchmark` measures how long customers wait for replies when many of them chat at once. Each virtual customer
+starts a conversation and sends two messages, waiting for the whole reply to each before sending the next. Start the
+server without `--reload`, then run:
+```bash
+uv run python -m chatbot.benchmark --concurrency 10 20
+```
+It reports the time until the first reply message and until the full reply (p50, p90, p95, p99 and max), for every
+reply and for only the messages the LLM answered. It also counts the messages the LLM failed on or took longer than
+`LLM_TIMEOUT_SECONDS` for, which the server answers from the message's keywords instead. Those replies look normal
+but are less accurate, so read the latency together with that count. The server says how it handled each message in
+the `X-Chatbot-LLM` response header: `answered`, `keyword-fallback`, `failed` or `not-needed`. Run
+`uv run python -m chatbot.benchmark --help` for the options, such as `--think-time` for the seconds a customer takes to
+type, `--conversations-per-user` for longer runs and `--output` to save the results as JSON. The conversations are
+saved in the database under users named `benchmark.<run id>.<user number>`.
+
 ## Troubleshooting
 
 - **The server still behaves like the old code.** Check that only one server is running and that it was started from
