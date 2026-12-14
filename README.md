@@ -40,7 +40,22 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    USER_NAME=<database user>
    PASSWORD=<database password>
    ```
-   The server currently always connects to `localhost:5432`, whatever `DATABASE_HOST` says.
+   Optional settings, with their defaults:
+   ```
+   DATABASE_PORT=5432
+   DATABASE_ECHO=false            # true logs every SQL statement
+   DATABASE_POOL_SIZE=10          # connections each server process keeps open
+   DATABASE_MAX_OVERFLOW=20       # extra connections it may open under load
+   TURN_LOCK_SECONDS=120          # after this, a message still being processed no longer blocks the next one
+   TURN_LOCK_WAIT_SECONDS=30      # how long a message waits for the previous one in its conversation, then gets 409
+   ```
+
+   **Upgrading a database from before messages and statuses had their own tables:** copy them over once, before
+   starting the new server:
+   ```bash
+   uv run python -m chatbot.migrate_json_columns
+   ```
+   It is safe to run again. It leaves the old `messages` and `status` columns of the `conversation` table in place.
 
 4. Run the tests:
    ```bash
@@ -64,11 +79,17 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
 
 The frontend is expected at `http://localhost:5173` (see the CORS settings in `src/chatbot/main.py`).
 
+Messages in the same conversation are processed one at a time, also across several server processes. A message sent
+while the previous one is still being answered waits for it, and gets `409 Conflict` if it waits longer than
+`TURN_LOCK_WAIT_SECONDS`.
+
 ## Troubleshooting
 
 - **The server still behaves like the old code.** Check that only one server is running and that it was started from
   the right copy and branch: `git branch --show-current` and `git log --oneline -1` in the directory you started it
   from. A server left running elsewhere (another terminal, PyCharm, or Windows when using WSL) can still be holding
   port 5090.
+- **An existing conversation shows up as closed, or without its earlier messages.** The database still has them in the
+  old JSON columns. Run `uv run python -m chatbot.migrate_json_columns`.
 - **`pip: command not found` after `uv sync`.** This is expected: use `uv run ...` to run commands in the project's
   environment, or `uv pip ...` for pip commands.

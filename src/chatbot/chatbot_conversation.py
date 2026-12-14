@@ -5,8 +5,9 @@ import time
 from datetime import datetime
 
 from langchain_core.messages import HumanMessage, SystemMessage
+import anyio
 from langchain_ollama import ChatOllama
-from starlette.concurrency import iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from .data_model import (
     ChangeDeliveryAddressSlots,
@@ -265,6 +266,8 @@ class ChatBotConversation:
     resumable_intents = ()
     # False while resuming a flow that already asked for its order id, so it doesn't pick up one given for another flow
     use_shared_order_id = True
+    # The conversation's turn lock while this message is processed, see lock_turn()
+    turn_lock_token = None
 
     def __init__(self):
         self.relational_database = RelationalDatabase.get_instance()
@@ -974,18 +977,25 @@ class ChatBotConversation:
         self._save_state(username, conversation_id)
 
     async def generate_responses(self, username, conversation_id):
-        if self.llm_failed:
-            yield self._send(username, conversation_id, "Sorry, I couldn't process that just now. Please try again.")
-        elif self.direct_reply is not None:
-            yield self._send(username, conversation_id, self.direct_reply)
-        else:
-            # The flows call the database, the mock backends and time.sleep, which would block the event loop and
-            # every other request on this worker. Each step of the generator runs in the threadpool instead.
-            async for event in iterate_in_threadpool(self._generate_flow_responses(username, conversation_id)):
-                yield event
+        try:
+            if self.llm_failed:
+                yield self._send(username, conversation_id,
+                                 "Sorry, I couldn't process that just now. Please try again.")
+            elif self.direct_reply is not None:
+                yield self._send(username, conversation_id, self.direct_reply)
+            else:
+                # The flows call the database, the mock backends and time.sleep, which would block the event loop and
+                # every other request on this worker. Each step of the generator runs in the threadpool instead.
+                async for event in iterate_in_threadpool(self._generate_flow_responses(username, conversation_id)):
+                    yield event
 
-        yield self.generate_message_complete(username=username,
-                                             conversation_id=conversation_id)
+            yield self.generate_message_complete(username=username,
+                                                 conversation_id=conversation_id)
+        finally:
+            # The flows save the state as they reply, so the turn only ends here. Shielded, since a client that
+            # disconnects cancels the stream and would otherwise cancel this too.
+            with anyio.CancelScope(shield=True):
+                await run_in_threadpool(self.unlock_turn, username, conversation_id)
 
     def _invalid_order_id_blocks_flow(self):
         # A mistyped order id gets "invalid" instead of a request for the order id or a repeat of an earlier result
@@ -1028,6 +1038,22 @@ class ChatBotConversation:
         if intent == "TRACK_DELIVERY_DELAY":
             return self._generate_delivery_delay_responses(username, conversation_id)
         return self._generate_cashback_responses(username, conversation_id)
+
+    def lock_turn(self, username, conversation_id):
+        # Waits for a message still being processed in this conversation, so this one starts from the state it saves.
+        # Returns False if it doesn't finish in time.
+        self.turn_lock_token = self.relational_database.acquire_turn_lock(username, conversation_id)
+        return self.turn_lock_token is not None
+
+    def unlock_turn(self, username, conversation_id):
+        # Safe to call more than once: only the first call releases the lock
+        token, self.turn_lock_token = self.turn_lock_token, None
+        if token is not None:
+            try:
+                self.relational_database.release_turn_lock(username, conversation_id, token)
+            except Exception as e:
+                # The lock expires on its own, so the conversation is only held up until then
+                print("Failed to release the turn lock:", e)
 
     def update(self, username, conversation_id, message, message_id, sent_at):
         initial_data = self.relational_database.get_chat_bot_state(username=username,

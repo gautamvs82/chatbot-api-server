@@ -1,0 +1,94 @@
+from unittest.mock import MagicMock
+
+import pytest
+from fastapi.testclient import TestClient
+
+import chatbot.chatbot_conversation as chatbot_conversation
+from chatbot.data_model import ChatBotState
+from chatbot.main import app
+
+TOKEN = "lock-token"
+PAYLOAD = {"username": "user", "conversation_id": "conv", "message_id": "msg-1",
+           "message": "Where is my order ORD-1000001 ?", "sent_at": "2026-12-14T10:00:00Z"}
+
+
+@pytest.fixture
+def database(monkeypatch):
+    # The endpoint builds a real ChatBotConversation, with the database and the LLM replaced
+    database = MagicMock()
+    database.acquire_turn_lock.return_value = TOKEN
+    database.get_last_status.return_value = {"status": "open", "created_at": "2026-12-14T09:59:00Z"}
+    database.get_chat_bot_state.return_value = {}
+    database.get_message_history.return_value = []
+    monkeypatch.setattr(chatbot_conversation.RelationalDatabase, "get_instance", lambda: database)
+    llm = MagicMock()
+    llm.with_structured_output.return_value.invoke.return_value = ChatBotState()
+    monkeypatch.setattr(chatbot_conversation, "get_base_llm", lambda: llm)
+    monkeypatch.setattr(chatbot_conversation.time, "sleep", lambda _: None)
+    return database
+
+
+def post_message(client):
+    with client.stream("POST", "/api/update-conversation", json=PAYLOAD) as response:
+        response.read()
+        return response
+
+
+def test_a_message_takes_the_turn_lock_and_releases_it_once_the_replies_are_sent(database):
+    with TestClient(app) as client:
+        response = post_message(client)
+    assert response.status_code == 200
+    assert b"message-complete" in response.content
+    database.acquire_turn_lock.assert_called_once_with("user", "conv")
+    database.release_turn_lock.assert_called_once_with("user", "conv", TOKEN)
+
+
+def test_the_lock_is_taken_before_the_state_is_loaded(database):
+    calls = []
+    database.acquire_turn_lock.side_effect = lambda *_: calls.append("lock") or TOKEN
+    database.get_chat_bot_state.side_effect = lambda **_: calls.append("load state") or {}
+    with TestClient(app) as client:
+        post_message(client)
+    assert calls == ["lock", "load state"]
+
+
+def test_a_message_gets_409_while_another_message_in_the_conversation_is_processed(database):
+    database.acquire_turn_lock.return_value = None
+    with TestClient(app) as client:
+        response = post_message(client)
+    assert response.status_code == 409
+    database.get_chat_bot_state.assert_not_called()
+    database.add_message.assert_not_called()
+    database.release_turn_lock.assert_not_called()
+
+
+def test_the_lock_is_released_when_the_conversation_is_closed(database):
+    database.get_last_status.return_value = {"status": "closed"}
+    with TestClient(app) as client:
+        response = post_message(client)
+    assert response.status_code == 400
+    database.release_turn_lock.assert_called_once_with("user", "conv", TOKEN)
+
+
+def test_the_lock_is_released_when_processing_the_message_fails(database):
+    database.get_chat_bot_state.side_effect = RuntimeError("database went away")
+    with TestClient(app) as client:
+        response = post_message(client)
+    assert response.status_code == 500
+    database.release_turn_lock.assert_called_once_with("user", "conv", TOKEN)
+
+
+def test_unlocking_twice_releases_the_lock_once(database):
+    conversation = chatbot_conversation.ChatBotConversation()
+    assert conversation.lock_turn("user", "conv")
+    conversation.unlock_turn("user", "conv")
+    conversation.unlock_turn("user", "conv")
+    database.release_turn_lock.assert_called_once_with("user", "conv", TOKEN)
+
+
+def test_a_failed_release_does_not_fail_the_turn(database):
+    database.release_turn_lock.side_effect = RuntimeError("database went away")
+    conversation = chatbot_conversation.ChatBotConversation()
+    conversation.lock_turn("user", "conv")
+    conversation.unlock_turn("user", "conv")
+    assert conversation.turn_lock_token is None

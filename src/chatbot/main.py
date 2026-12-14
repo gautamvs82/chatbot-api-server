@@ -2,6 +2,7 @@ from fastapi import FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from sse_starlette.sse import EventSourceResponse
+from starlette.background import BackgroundTask
 import uvicorn
 
 from .chatbot_conversation import ChatBotConversation
@@ -78,11 +79,23 @@ def update_conversation(request_payload: UpdateConversationRequest):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Missing parameters)")
     try:
         chatbot_conversation = ChatBotConversation()
-        if chatbot_conversation.is_closed(request_payload.username, request_payload.conversation_id):
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Attempting to update a closed conversation)")
-        chatbot_conversation.update(request_payload.username, request_payload.conversation_id, request_payload.message,
-                                    request_payload.message_id, request_payload.sent_at)
-        return EventSourceResponse(chatbot_conversation.generate_responses(request_payload.username, request_payload.conversation_id))
+        if not chatbot_conversation.lock_turn(request_payload.username, request_payload.conversation_id):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="Conflict (The previous message in this conversation is still being processed)")
+        try:
+            if chatbot_conversation.is_closed(request_payload.username, request_payload.conversation_id):
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Attempting to update a closed conversation)")
+            chatbot_conversation.update(request_payload.username, request_payload.conversation_id, request_payload.message,
+                                        request_payload.message_id, request_payload.sent_at)
+        except BaseException:
+            chatbot_conversation.unlock_turn(request_payload.username, request_payload.conversation_id)
+            raise
+        # The stream releases the turn lock when it ends. The background task also releases it if the client
+        # disconnects before the stream starts.
+        return EventSourceResponse(
+            chatbot_conversation.generate_responses(request_payload.username, request_payload.conversation_id),
+            background=BackgroundTask(chatbot_conversation.unlock_turn, request_payload.username,
+                                      request_payload.conversation_id))
     except HTTPException as e:
         print("Exception while updating conversation: ", e)
         raise HTTPException(status_code=e.status_code, detail=e.detail)
