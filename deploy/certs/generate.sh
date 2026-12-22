@@ -5,7 +5,8 @@
 #
 #   deploy/certs/generate.sh [extra host name or IP address ...]
 #
-# It is valid for localhost, 127.0.0.1 and ::1, plus the extra names you pass. It does nothing if a certificate is
+# It is valid for localhost, 127.0.0.1 and ::1, and for nginx, the name the web app's container calls the API by in
+# Docker Compose, plus the extra names you pass. It does nothing if a certificate is
 # already there; delete the two files to make a new one. For a real deployment use a certificate from your own CA or
 # Let's Encrypt instead, saved under the same two file names.
 set -euo pipefail
@@ -16,7 +17,7 @@ if [[ -f server.crt && -f server.key ]]; then
     exit 0
 fi
 
-san="DNS:localhost,IP:127.0.0.1,IP:::1"
+san="DNS:localhost,DNS:nginx,IP:127.0.0.1,IP:::1"
 for name in "$@"; do
     if [[ "$name" =~ ^[0-9.]+$ || "$name" == *:* ]]; then san+=",IP:$name"; else san+=",DNS:$name"; fi
 done

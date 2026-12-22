@@ -87,6 +87,12 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
 
 ## Chatting in the browser
 
+**With Docker Compose** the chat page is part of the stack, at `https://localhost:9233`: log in with a user made in the
+Compose database (see [Authentication](#authentication)). nginx serves it over HTTPS with the same certificate as the
+API, and the `web` container calls the API through nginx, also over HTTPS, checking its certificate. The container gets
+only the public certificate, never the key. Run it as one container, as its logins are kept in its memory. The
+rest of this section is for running the page by hand, without Docker.
+
 `chatbot.web` is a small web app with a chat page. Start the API server (step 5), make a user (see [Authentication](#authentication)), then in another terminal:
 ```bash
 uv run python -m chatbot.web
@@ -116,7 +122,7 @@ while the previous one is still being answered waits for it, and gets `409 Confl
 ## Running with Docker Compose
 
 `compose.yaml` runs the API the way it would be deployed: nginx in front of several API containers, each running
-several server processes, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on this
+several server processes, with PostgreSQL behind PgBouncer, plus the chat page (`web`) and Grafana. The LLM runs outside, by default the Ollama on this
 machine.
 ```bash
 deploy/certs/generate.sh                 # once: a self-signed certificate, see "HTTPS" below
@@ -126,7 +132,8 @@ docker compose up --build -d
 docker compose exec api python -m chatbot.users create alice      # asks for a password
 curl --cacert deploy/certs/server.crt https://localhost:8443/readyz   # {"status":"ready","database":"ok"}
 ```
-The API is then at `https://localhost:8443`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
+The API is then at `https://localhost:8443`, the chat page at `https://localhost:9233` and the dashboards at
+`https://localhost:8443/grafana/`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
 for example `CHATBOT_API_REPLICAS=4 docker compose up -d` (then `docker compose restart nginx`, which only looks up the
 API containers when it starts):
 
@@ -138,7 +145,8 @@ API containers when it starts):
 | `CHATBOT_AUTH_TOKEN_MINUTES` | `60` | how long a login token works |
 | `CHATBOT_GRAFANA_ADMIN_PASSWORD` | none, required | the `admin` password of Grafana, see [Observability](#observability) |
 | `CHATBOT_GRAFANA_DB_PASSWORD` | `grafana` | the password of Grafana's read-only database user |
-| `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer |
+| `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer, for the API and Grafana |
+| `CHATBOT_WEB_PORT` | `9233` | HTTPS port of the chat page |
 | `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
 | `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
 | `CHATBOT_DB_NAME`, `CHATBOT_DB_USER`, `CHATBOT_DB_PASSWORD` | `chatbot` | the database in the `postgres` container |
@@ -242,6 +250,10 @@ passes requests on to the API containers over the private Docker network, which 
   for a year, in `deploy/certs/server.crt` and `server.key` (git-ignored). For another host name, pass it:
   `deploy/certs/generate.sh api.example.com`. For a real deployment save a certificate from your CA or Let's Encrypt
   under the same two names. After replacing it, run `docker compose restart nginx`.
+- **A certificate made before the chat page was added to Compose** doesn't cover the name `nginx`, which the `web`
+  container calls the API by, so its logins fail with a certificate error. Delete the two files, run `generate.sh`
+  again and run `docker compose restart nginx`. Anything that trusted the old `server.crt`, such as a browser or a web
+  app started by hand, needs the new one.
 - **Callers must trust it.** A self-signed certificate is its own CA, so give `server.crt` to the caller:
   `curl --cacert deploy/certs/server.crt https://localhost:8443/...`, `REQUESTS_CA_BUNDLE=deploy/certs/server.crt` for
   the benchmark (with `--url https://localhost:8443`), or `--api-ca-cert` for the web app below. Certificates are

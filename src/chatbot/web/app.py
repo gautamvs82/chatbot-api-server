@@ -258,7 +258,9 @@ def main(argv=None):
         if getattr(args, name) and not Path(getattr(args, name)).is_file():
             parser.error("%s: no such file" % getattr(args, name))
     tls = {"ssl_certfile": args.ssl_certfile, "ssl_keyfile": args.ssl_keyfile} if args.ssl_certfile else {}
-    uvicorn.run(create_app(api_url=args.api_url, ca_cert=args.api_ca_cert), host=args.host, port=args.port, **tls)
+    # One process, whatever WEB_CONCURRENCY says (the API's image sets it): the sessions are kept in this process's memory
+    uvicorn.run(create_app(api_url=args.api_url, ca_cert=args.api_ca_cert), host=args.host, port=args.port, workers=1,
+                **tls)
 
 
 

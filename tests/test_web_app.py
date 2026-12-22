@@ -89,16 +89,18 @@ def run_main(monkeypatch, argv, env=None):
         monkeypatch.delenv(name, raising=False)
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setattr("chatbot.web.app.uvicorn.run", lambda app, host, port, **tls: calls.update(host=host, port=port, **tls))
+    monkeypatch.setattr("chatbot.web.app.uvicorn.run", lambda app, host, port, workers, **tls: calls.update(
+        host=host, port=port, workers=workers, **tls))
     main(argv)
     return calls
 
 
 def test_host_and_port_come_from_flags_or_environment(monkeypatch):
-    assert run_main(monkeypatch, []) == {"host": "0.0.0.0", "port": 9233}
-    assert run_main(monkeypatch, ["--host", "127.0.0.1", "--port", "8000"]) == {"host": "127.0.0.1", "port": 8000}
+    assert run_main(monkeypatch, []) == {"host": "0.0.0.0", "port": 9233, "workers": 1}
+    assert run_main(monkeypatch, ["--host", "127.0.0.1", "--port", "8000"]) == \
+        {"host": "127.0.0.1", "port": 8000, "workers": 1}
     assert run_main(monkeypatch, [], {"CHATBOT_WEB_HOST": "::1", "CHATBOT_WEB_PORT": "7000"}) == \
-        {"host": "::1", "port": 7000}
+        {"host": "::1", "port": 7000, "workers": 1}
     assert run_main(monkeypatch, ["--port", "1"], {"CHATBOT_WEB_PORT": "7000"})["port"] == 1
 
 
@@ -127,7 +129,7 @@ def test_serves_https_when_given_a_certificate_and_key(monkeypatch, tmp_path):
     cert, key = tmp_path / "s.crt", tmp_path / "s.key"
     cert.write_text("c"), key.write_text("k")
     calls = run_main(monkeypatch, ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)])
-    assert calls == {"host": "0.0.0.0", "port": 9233, "ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+    assert calls == {"host": "0.0.0.0", "port": 9233, "workers": 1, "ssl_certfile": str(cert), "ssl_keyfile": str(key)}
     env = {"CHATBOT_WEB_SSL_CERTFILE": str(cert), "CHATBOT_WEB_SSL_KEYFILE": str(key)}
     assert run_main(monkeypatch, [], env)["ssl_keyfile"] == str(key)
 
@@ -234,3 +236,8 @@ def test_the_cookie_is_not_marked_secure_for_a_plain_http_page():
                     base_url="http://web.test") as c:
         response = c.post("/auth/login", json={"username": "alice", "password": "correct horse"})
         assert "secure" not in response.headers["set-cookie"].lower()
+
+
+def test_it_runs_as_one_process_even_when_the_environment_asks_for_more(monkeypatch):
+    # The API's image sets WEB_CONCURRENCY, which uvicorn reads as its worker count
+    assert run_main(monkeypatch, [], {"WEB_CONCURRENCY": "4"})["workers"] == 1
