@@ -201,6 +201,24 @@ def promo_code_in_text(promo_code, text):
     return bool(promo_code) and re.search(rf"(?<!\w){re.escape(promo_code)}(?!\w)", text or "", re.IGNORECASE) is not None
 
 
+# A promo code the customer typed, found without the LLM: "the promo code is WINTER10", "code: winter10" or a bare
+# "WINTER10". Codes have letters and digits, or are all capitals, so "the code is not working" gives nothing.
+PROMO_CODE_AFTER_KEYWORD = re.compile(
+    r"\b(?:promo(?:tional)?(?:\s+code)?|coupon(?:\s+code)?|voucher(?:\s+code)?|code)\s*(?:is|:|=|-|was)?\s*[\"'`]?"
+    r"([A-Za-z0-9]{4,20})\b", re.IGNORECASE)
+PROMO_CODE_BARE = re.compile(r"(?<![\w-])(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{4,20}(?![\w-])")
+
+
+def find_promo_code(text):
+    text = text or ""
+    for match in PROMO_CODE_AFTER_KEYWORD.finditer(text):
+        word = match.group(1)
+        if any(c.isdigit() for c in word) or (word.isalpha() and word.isupper()):
+            return word.upper()
+    match = PROMO_CODE_BARE.search(text)
+    return match.group(0) if match else None
+
+
 # Where a message gives an address: "address is X", "new address: X", "change it to X", "deliver ORD-1234567 to X"
 ADDRESS_INTRO_PATTERNS = (
     re.compile(r"\baddress\s*(?:is|:|-|to|should be|will be|would be)\s+(.+)", re.IGNORECASE),
@@ -456,11 +474,14 @@ class ChatBotConversation:
         # Status and promo code are not taken on trust from the LLM: a code only counts if the customer typed it
         intent = "PROMO_CODE_ERRORS"
         prior = PromoCodeErrorSlots.model_validate(self.current_chat_bot_state.promo_code_errors)
+        # The LLM may miss a code, or be down, so a code in the message itself counts too
         llm_code = updated_chat_bot_state.promo_code_errors.promo_code
+        typed_code = find_promo_code(user_message)
 
         if prior.status in FINISHED_STATUSES and prior.promo_code is not None:
             # A code typed in this message starts a new check, even the same one, as the cart may have changed
-            promo_code = next((code for code in (llm_code, prior.promo_code) if promo_code_in_text(code, user_message)), None)
+            promo_code = next((code for code in (llm_code, typed_code, prior.promo_code)
+                                if promo_code_in_text(code, user_message)), None)
             if promo_code is None:
                 updated_chat_bot_state.promo_code_errors = prior
                 if intent in updated_chat_bot_state.active_intents:
@@ -472,7 +493,7 @@ class ChatBotConversation:
                 updated_chat_bot_state.blocked_intents.remove(intent)
         else:
             customer_messages = self._customer_messages()
-            promo_code = next((code for code in (llm_code, prior.promo_code)
+            promo_code = next((code for code in (llm_code, typed_code, prior.promo_code)
                                if any(promo_code_in_text(code, message) for message in customer_messages)), None)
 
         updated_chat_bot_state.promo_code_errors = PromoCodeErrorSlots(

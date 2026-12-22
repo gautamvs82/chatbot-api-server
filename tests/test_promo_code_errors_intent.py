@@ -249,12 +249,13 @@ def test_code_the_customer_never_typed_is_rejected():
     conversation.get_promo_code_policy.assert_not_called()
 
 
-def test_part_of_a_typed_code_is_rejected():
+def test_part_of_a_typed_code_is_replaced_by_the_whole_code():
+    # The LLM cut the code short: what the customer typed is checked, never the part
     conversation = make_conversation()
 
     run_turn(conversation, llm_state(promo_code="SUMMER"), "My promo code SUMMER20 fails")
 
-    conversation.get_promo_code_policy.assert_not_called()
+    conversation.get_promo_code_policy.assert_called_once_with("SUMMER20")
 
 
 def test_typed_code_is_normalized_to_upper_case():
@@ -391,3 +392,31 @@ def test_mock_backend_does_not_know_made_up_codes():
     del conversation.get_promo_code_policy
 
     assert conversation.get_promo_code_policy("FAKE99") is None
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("the promo code is WINTER10", "WINTER10"),
+    ("My code: summer20 doesn't work", "SUMMER20"),
+    ("WINTER10", "WINTER10"),
+    ("I used coupon FREESHIP", "FREESHIP"),
+    ("the promo code is not working", None),
+    ("My promo code isn't valid", None),
+    ("Track ORD-1234567 please", None),
+    ("Could you please help me diagnose the promo code errors ?", None),
+])
+def test_finds_a_promo_code_in_a_message(message, expected):
+    from chatbot.chatbot_conversation import find_promo_code
+    assert find_promo_code(message) == expected
+
+
+def test_code_in_the_message_counts_when_the_llm_returns_none():
+    # The LLM is down (keyword fallback) or missed the code: the state is the previous one, without the code
+    prior = ChatBotState.model_validate({"primary_focus_intent": INTENT, "active_intents": [INTENT],
+                                         "promo_code_errors": {"status": "COLLECTING_SLOTS"}})
+    conversation = make_conversation(prior)
+    conversation.conversation_history = [("User", "Could you please help me diagnose the promo code errors ?"),
+                                         ("System", "Could you please share the promo code ?"),
+                                         ("User", "the promo code is WINTER10")]
+    state = correct(conversation, llm_state(status="COLLECTING_SLOTS"), "the promo code is WINTER10")
+    assert state.promo_code_errors.promo_code == "WINTER10"
+    assert state.promo_code_errors.status == TaskStatus.CHECKING_WITH_BACKEND
