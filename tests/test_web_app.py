@@ -1,3 +1,5 @@
+import json
+
 import httpx
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +9,20 @@ from chatbot.web.app import DEFAULT_HOST, DEFAULT_PORT, WebSettings, create_app,
 SSE = b'data: {"event": "message-update", "data": {"message": "Hi"}}\r\n\r\n'
 
 
+TOKEN = "api-token-from-login"
+SEEN = []
+
+
 def api_handler(request: httpx.Request) -> httpx.Response:
+    SEEN.append(request)
+    if request.url.path == "/api/login":
+        body = json.loads(request.content)
+        if body == {"username": "alice", "password": "correct horse"}:
+            return httpx.Response(200, json={"username": "alice", "access_token": TOKEN, "token_type": "bearer",
+                                             "expires_in": 3600})
+        return httpx.Response(401, json={"detail": "Invalid username or password"})
+    if request.headers.get("authorization") != "Bearer " + TOKEN:
+        return httpx.Response(401, json={"detail": "Not authenticated"})
     if request.url.path == "/api/update-conversation":
         async def stream():
             yield SSE
@@ -18,9 +33,18 @@ def api_handler(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.fixture
-def client():
-    with TestClient(create_app(api_url="http://api", transport=httpx.MockTransport(api_handler))) as c:
+def anonymous_client():
+    SEEN.clear()
+    with TestClient(create_app(api_url="http://api", transport=httpx.MockTransport(api_handler)),
+                    base_url="https://web.test") as c:
         yield c
+
+
+@pytest.fixture
+def client(anonymous_client):
+    response = anonymous_client.post("/auth/login", json={"username": "alice", "password": "correct horse"})
+    assert response.status_code == 200
+    return anonymous_client
 
 
 def test_serves_the_chat_page(client):
@@ -47,7 +71,7 @@ def test_unreachable_api_gives_502():
     def refuse(request):
         raise httpx.ConnectError("refused")
     with TestClient(create_app(api_url="http://api", transport=httpx.MockTransport(refuse))) as c:
-        assert c.post("/api/create-conversation", json={}).status_code == 502
+        assert c.post("/auth/login", json={"username": "alice", "password": "x"}).status_code == 502
 
 
 def test_defaults_to_all_interfaces_on_9233(monkeypatch):
@@ -115,3 +139,98 @@ def test_a_certificate_needs_its_key_and_must_exist(monkeypatch, tmp_path):
         run_main(monkeypatch, ["--ssl-certfile", str(cert)])
     with pytest.raises(SystemExit):
         run_main(monkeypatch, ["--ssl-certfile", str(cert), "--ssl-keyfile", str(tmp_path / "missing.key")])
+
+
+# --- login and sessions ---
+
+def test_the_page_is_public_but_the_api_needs_a_login(anonymous_client):
+    assert anonymous_client.get("/").status_code == 200
+    assert anonymous_client.get("/healthz").status_code == 200
+    assert anonymous_client.get("/auth/me").status_code == 401
+    response = anonymous_client.post("/api/create-conversation", json={})
+    assert response.status_code == 401
+    assert not [r for r in SEEN if r.url.path != "/api/login"], "an unauthenticated call reached the API"
+
+
+def test_login_sets_a_locked_down_cookie_and_never_shows_the_token(anonymous_client):
+    response = anonymous_client.post("/auth/login", json={"username": "alice", "password": "correct horse"})
+    assert response.status_code == 200 and response.json() == {"username": "alice"}
+    assert TOKEN not in response.text
+    cookie = response.headers["set-cookie"].lower()
+    assert "httponly" in cookie and "samesite=strict" in cookie and "secure" in cookie
+    assert TOKEN not in cookie
+    assert anonymous_client.get("/auth/me").json() == {"username": "alice"}
+
+
+def test_wrong_credentials_give_no_session(anonymous_client):
+    response = anonymous_client.post("/auth/login", json={"username": "alice", "password": "wrong"})
+    assert response.status_code == 401 and "set-cookie" not in response.headers
+    assert anonymous_client.get("/auth/me").status_code == 401
+
+
+def test_the_api_gets_the_token_and_not_the_browsers_credentials(client):
+    SEEN.clear()
+    client.post("/api/create-conversation", json={}, headers={"Authorization": "Bearer forged", "X-Test": "1"})
+    call = SEEN[-1]
+    assert call.headers["authorization"] == "Bearer " + TOKEN
+    assert "cookie" not in call.headers
+
+
+def test_the_api_login_is_only_reachable_through_the_login_route(client):
+    assert client.post("/api/login", json={"username": "alice", "password": "correct horse"}).status_code == 404
+
+
+def test_logout_ends_the_session(client):
+    assert client.post("/auth/logout").status_code == 200
+    assert client.get("/auth/me").status_code == 401
+    assert client.post("/api/create-conversation", json={}).status_code == 401
+
+
+def test_a_stolen_old_session_id_does_not_survive_logout(client):
+    old = client.cookies.get("chatbot_session")
+    client.post("/auth/logout")
+    client.cookies.set("chatbot_session", old)
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_logging_in_again_replaces_the_session_id(client):
+    first = client.cookies.get("chatbot_session")
+    client.post("/auth/login", json={"username": "alice", "password": "correct horse"})
+    assert client.cookies.get("chatbot_session") != first
+    client.cookies.set("chatbot_session", first)
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_cross_site_requests_are_refused(client):
+    assert client.post("/api/create-conversation", json={}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.post("/api/create-conversation", json={}, headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+    assert client.post("/auth/logout", headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.post("/auth/login", json={"username": "alice", "password": "correct horse"},
+                       headers={"Origin": "https://evil.example"}).status_code == 403
+    assert client.post("/api/create-conversation", json={}, headers={"Origin": "https://web.test"}).status_code == 200
+
+
+def test_an_expired_session_has_to_log_in_again(client, monkeypatch):
+    import chatbot.web.app as web
+    now = web.time.monotonic()
+    monkeypatch.setattr(web.time, "monotonic", lambda: now + 3601)
+    assert client.get("/auth/me").status_code == 401
+
+
+def test_a_token_the_api_no_longer_accepts_ends_the_session():
+    def api(request):
+        if request.url.path == "/api/login":
+            return httpx.Response(200, json={"username": "alice", "access_token": "t", "expires_in": 3600})
+        return httpx.Response(401, json={"detail": "Invalid or expired token"})
+    with TestClient(create_app(api_url="http://api", transport=httpx.MockTransport(api)),
+                    base_url="https://web.test") as c:
+        c.post("/auth/login", json={"username": "alice", "password": "x"})
+        assert c.post("/api/create-conversation", json={}).status_code == 401
+        assert c.get("/auth/me").status_code == 401
+
+
+def test_the_cookie_is_not_marked_secure_for_a_plain_http_page():
+    with TestClient(create_app(api_url="http://api", transport=httpx.MockTransport(api_handler)),
+                    base_url="http://web.test") as c:
+        response = c.post("/auth/login", json={"username": "alice", "password": "correct horse"})
+        assert "secure" not in response.headers["set-cookie"].lower()

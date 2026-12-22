@@ -40,8 +40,16 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    USER_NAME=<database user>
    PASSWORD=<database password>
    ```
+   and the secret that signs the login tokens, at least 32 characters, the same for every server process. The server
+   won't start without it:
+   ```
+   AUTH_SECRET=<output of: openssl rand -hex 32>
+   ```
    Optional settings, with their defaults:
    ```
+   AUTH_TOKEN_MINUTES=60          # how long a login token works
+   AUTH_MAX_FAILED_LOGINS=5       # wrong passwords in a row before the user is locked out
+   AUTH_LOCKOUT_MINUTES=15        # how long the lockout lasts
    DATABASE_PORT=5432
    DATABASE_ECHO=false            # true logs every SQL statement
    DATABASE_POOL_SIZE=10          # connections each server process keeps open
@@ -79,11 +87,11 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
 
 ## Chatting in the browser
 
-`chatbot.web` is a small web app with a chat page. Start the API server (step 5), then in another terminal:
+`chatbot.web` is a small web app with a chat page. Start the API server (step 5), make a user (see [Authentication](#authentication)), then in another terminal:
 ```bash
 uv run python -m chatbot.web
 ```
-and open `http://localhost:9233`. It listens on `0.0.0.0` port `9233` by default. Change that with flags or
+and open `http://localhost:9233`, where you log in. It listens on `0.0.0.0` port `9233` by default. Change that with flags or
 environment variables (also readable from `.env`); a flag wins over the variable:
 
 | Flag | Variable | Default | |
@@ -95,8 +103,8 @@ environment variables (also readable from `.env`); a flag wins over the variable
 | `--api-ca-cert` | `CHATBOT_WEB_API_CA_CERT` | system's | certificate to trust for an `https` API, see [HTTPS](#https) |
 
 The page passes its requests on to the API through the web app, so the API's `CORS_ALLOWED_ORIGINS` needs no change.
-Each browser gets a user name saved in its local storage, so its conversations are saved together; "New chat" closes
-the conversation and starts another.
+Conversations are saved under the name you log in with; "New chat" closes the conversation and starts another, and
+"Log out" ends the session.
 
 The frontend of your own is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
 separated by commas.
@@ -112,7 +120,9 @@ several server processes, with PostgreSQL behind PgBouncer. The LLM runs outside
 machine.
 ```bash
 deploy/certs/generate.sh                 # once: a self-signed certificate, see "HTTPS" below
+export CHATBOT_AUTH_SECRET=$(openssl rand -hex 32)   # or put it in .env; keep it, as users' logins depend on it
 docker compose up --build -d
+docker compose exec api python -m chatbot.users create alice      # asks for a password
 curl --cacert deploy/certs/server.crt https://localhost:8443/readyz   # {"status":"ready","database":"ok"}
 ```
 The API is then at `https://localhost:8443`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
@@ -123,6 +133,8 @@ API containers when it starts):
 |---|---|---|
 | `CHATBOT_API_REPLICAS` | `2` | API containers |
 | `CHATBOT_API_WORKERS` | `2` | server processes in each API container |
+| `CHATBOT_AUTH_SECRET` | none, required | signs the login tokens, see [Authentication](#authentication) |
+| `CHATBOT_AUTH_TOKEN_MINUTES` | `60` | how long a login token works |
 | `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer |
 | `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
 | `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
@@ -145,6 +157,47 @@ API containers when it starts):
 - **Outside Compose:** `CORS_ALLOWED_ORIGINS` sets the frontend URLs, `WEB_CONCURRENCY` the number of server
   processes for `uvicorn` (without `--reload`), and a load balancer must pass streamed replies on without buffering
   them, as `deploy/nginx/nginx.conf` does.
+
+## Authentication
+
+Every endpoint of the API except `/healthz`, `/readyz` and `/api/login` needs a login token, and a user only reaches
+their own conversations.
+
+- **Users** are made by an operator, so nobody can sign themselves up:
+  ```bash
+  uv run python -m chatbot.users create alice        # asks for the password (8 characters or more)
+  uv run python -m chatbot.users set-password alice  # also lifts a lockout
+  uv run python -m chatbot.users delete alice        # their saved conversations stay
+  uv run python -m chatbot.users list
+  ```
+  Passwords are stored as salted scrypt hashes.
+- **Make users in the database of the API that will log them in.** The command above uses the database in `.env`, which
+  is the one for an API started with `uv run uvicorn ...`. The Compose stack has its own PostgreSQL, so for that API
+  run the command inside it, where it asks for the password:
+  ```bash
+  docker compose exec api python -m chatbot.users create alice
+  ```
+  (Compose needs `CHATBOT_AUTH_SECRET` set for any `docker compose` command; for `exec` any 32+ character value will do,
+  as it doesn't touch the running containers.) A user made in one database can't log in to the other API, and it shows
+  up as "Invalid username or password". `list` shows which users the database you're talking to has.
+- **Login:** `POST /api/login` with `{"username": ..., "password": ...}` returns `{"access_token": ..., "expires_in":
+  ...}`. Send the token on the other endpoints as `Authorization: Bearer <token>`. It is a signed JWT (HS256, made with
+  `AUTH_SECRET`), and works for `AUTH_TOKEN_MINUTES`. A missing, forged or expired token gets `401`.
+- **Who you are comes from the token.** The `username` in a request body must be the token's user, or the request
+  gets `403`.
+- **Wrong passwords** are counted per user: after `AUTH_MAX_FAILED_LOGINS` in a row the user is locked out for
+  `AUTH_LOCKOUT_MINUTES`, and nginx limits logins to 30 a minute per address. A wrong password, an unknown user and a
+  lockout get the same answer, in the same time, so they can't be told apart. The trade-off: someone who knows a
+  username can keep that user locked out. `set-password` lifts it.
+- **The web app** logs users in at `/auth/login` and keeps the API's token to itself, in a server-side session. The
+  browser only gets an `HttpOnly`, `SameSite=Strict` session cookie (`Secure` on HTTPS). Requests from other sites are
+  refused. Sessions live in the web app's memory, so run one process, and a restart logs everyone out. The cookie is
+  `Secure` when the page is served over HTTPS; behind your own TLS proxy set `CHATBOT_WEB_COOKIE_SECURE=true`.
+- **The benchmark** makes its own tokens from the secret: `AUTH_SECRET=... uv run python -m chatbot.benchmark ...`, or
+  `--auth-secret`. Its customers needn't be users. The integration tests do the same for `integration.test`.
+- **Limits.** A token can't be taken back before it ends, so a deleted user's token works until then: keep
+  `AUTH_TOKEN_MINUTES` short, or change `AUTH_SECRET` to end every login at once. Changing the secret logs everyone out.
+  Use HTTPS, or passwords and tokens travel in the clear.
 
 ## HTTPS
 

@@ -12,6 +12,7 @@ from chatbot.main import app
 
 @pytest.fixture
 def database(monkeypatch):
+    monkeypatch.setenv("AUTH_SECRET", "x" * 32)
     database = MagicMock()
     monkeypatch.setattr(relational_database.RelationalDatabase, "get_instance", lambda: database)
     # Starting the app would otherwise warm up the real model

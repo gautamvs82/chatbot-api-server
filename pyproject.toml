@@ -28,6 +28,7 @@ dependencies = [
     "psycopg>=3.3.5",
     "psycopg-binary>=3.3.5",
     "pydantic-settings>=2.15.0",
+    "pyjwt>=2.8.0",
     "requests>=2.34.2",
     "sqlmodel>=0.0.42",
     "sse-starlette>=3.4.11",

@@ -1,7 +1,8 @@
 import threading
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, status
+import jwt
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -9,6 +10,8 @@ from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 import uvicorn
 
+from .auth import (create_access_token, decode_access_token, get_auth_settings, verify_password,
+                   verify_unknown_user)
 from .chatbot_conversation import ChatBotConversation, warm_up_llm
 from .config import ServerSettings
 from .llm import get_llm_settings
@@ -27,6 +30,8 @@ def _warm_up_llm_in_background():
 
 @asynccontextmanager
 async def lifespan(_app):
+    # Refuses to start without a signing secret, instead of serving an API anyone can log in to
+    get_auth_settings()
     if get_llm_settings().warm_up:
         _warm_up_llm_in_background()
     yield
@@ -61,6 +66,60 @@ def ready():
     return {"status": "ready", "database": "ok"}
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+class LoginResponse(BaseModel):
+    username: str
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+
+UNAUTHORIZED = {"WWW-Authenticate": "Bearer"}
+
+def authenticated_user(request: Request) -> str:
+    """The user the request's bearer token was made for. Nothing in the request body is trusted for this."""
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Not authenticated", headers=UNAUTHORIZED)
+    try:
+        return decode_access_token(token.strip(), get_auth_settings().secret)
+    except jwt.InvalidTokenError:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired token",
+                            headers=UNAUTHORIZED)
+
+def require_own_username(user: str, username: str):
+    # Users only reach their own conversations, whatever username a request names
+    if username != user:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="Forbidden (The request is for another user's conversation)")
+
+@app.post("/api/login", response_model=LoginResponse)
+# A plain def, so FastAPI runs it in the threadpool: hashing a password takes a while
+def login(request_payload: LoginRequest) -> LoginResponse:
+    settings = get_auth_settings()
+    database = RelationalDatabase.get_instance()
+    user = database.get_user(request_payload.username)
+    # One answer for an unknown user, a wrong password and a lockout, so none of them can be told apart
+    invalid = HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail="Invalid username or password, or the user is temporarily locked out",
+                            headers=UNAUTHORIZED)
+    if user is None:
+        verify_unknown_user()
+        raise invalid
+    if database.is_user_locked(user.username):
+        # Takes as long as checking a password, so the time doesn't tell a locked user from the others
+        verify_unknown_user()
+        raise invalid
+    if not verify_password(request_payload.password, user.password_hash):
+        database.record_failed_login(user.username, settings.max_failed_logins, settings.lockout_minutes)
+        raise invalid
+    database.record_successful_login(user.username)
+    token, expires_in = create_access_token(user.username, settings.secret, settings.token_minutes)
+    return LoginResponse(username=user.username, access_token=token, expires_in=expires_in)
+
+
 class CreateConversationRequest(BaseModel):
     username: str
     channel: str
@@ -92,9 +151,11 @@ class CloseConversationResponse(BaseModel):
     closed_at: str
 
 @app.post("/api/create-conversation", response_model=CreateConversationResponse)
-def create_conversation(request_payload: CreateConversationRequest) -> CreateConversationResponse:
+def create_conversation(request_payload: CreateConversationRequest,
+                        user: str = Depends(authenticated_user)) -> CreateConversationResponse:
     if request_payload is None or request_payload.username is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request")
+    require_own_username(user, request_payload.username)
     try:
         chatbot_conversation = ChatBotConversation()
         conversation_id = chatbot_conversation.create(request_payload.username)
@@ -117,7 +178,8 @@ def create_conversation(request_payload: CreateConversationRequest) -> CreateCon
 
 @app.post("/api/update-conversation")
 # A plain def, so FastAPI runs it in the threadpool: the database and the LLM calls in it block
-def update_conversation(request_payload: UpdateConversationRequest):
+def update_conversation(request_payload: UpdateConversationRequest, user: str = Depends(authenticated_user)):
+    require_own_username(user, request_payload.username)
     if request_payload is None or request_payload.username is None or request_payload.conversation_id is None \
             or request_payload.message_id is None or request_payload.message is None or request_payload.sent_at is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Missing parameters)")
@@ -151,7 +213,9 @@ def update_conversation(request_payload: UpdateConversationRequest):
 
 @app.post("/api/close-conversation", response_model=CloseConversationResponse)
 # A plain def, so FastAPI runs its database calls in the threadpool
-def close_conversation(request_payload: CloseConversationRequest) -> CloseConversationResponse:
+def close_conversation(request_payload: CloseConversationRequest,
+                       user: str = Depends(authenticated_user)) -> CloseConversationResponse:
+    require_own_username(user, request_payload.username)
     if request_payload is None or request_payload.username is None or request_payload.conversation_id is None \
             or request_payload.closed_by is None or request_payload.close_reason is None:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Bad Request (Missing parameters)")

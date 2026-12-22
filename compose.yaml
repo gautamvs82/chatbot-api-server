@@ -2,7 +2,9 @@
 # this machine. Start it with:
 #
 #   deploy/certs/generate.sh
+#   export CHATBOT_AUTH_SECRET=$(openssl rand -hex 32)    # or put it in .env
 #   docker compose up --build -d
+#   docker compose exec api python -m chatbot.users create <username>
 #
 # The API is then at https://localhost:8443. The settings below can be changed with CHATBOT_* variables in the shell
 # or in .env. They have their own names, so the .env settings for running the server outside Docker don't leak in.
@@ -49,6 +51,9 @@ services:
       DATABASE_MAX_OVERFLOW: "5"
       # Server processes per container
       WEB_CONCURRENCY: ${CHATBOT_API_WORKERS:-2}
+      # Signs the access tokens: the same in every API container, kept secret. Make one with: openssl rand -hex 32
+      AUTH_SECRET: ${CHATBOT_AUTH_SECRET:?Set CHATBOT_AUTH_SECRET to a random string of at least 32 characters, e.g. from openssl rand -hex 32}
+      AUTH_TOKEN_MINUTES: ${CHATBOT_AUTH_TOKEN_MINUTES:-60}
       LLM_PROVIDER: ${CHATBOT_LLM_PROVIDER:-ollama}
       LLM_MODEL: ${CHATBOT_LLM_MODEL:-llama3.2:3b}
       # The Ollama on this machine must listen on an address containers can reach, see the README

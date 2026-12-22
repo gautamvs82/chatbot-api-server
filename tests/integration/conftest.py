@@ -36,8 +36,12 @@ def client():
     _skip_unless_ollama_has_the_model()
     _skip_unless_the_database_is_reachable()
     from fastapi.testclient import TestClient
+    from chatbot.auth import create_access_token
     from chatbot.main import app
-    with TestClient(app) as test_client:
+    # The API signs and checks its tokens with AUTH_SECRET, so a test secret and a token for the test user do
+    os.environ["AUTH_SECRET"] = "integration-test-secret-integration-test"
+    token, _ = create_access_token(USERNAME, os.environ["AUTH_SECRET"], minutes=60)
+    with TestClient(app, headers={"Authorization": "Bearer " + token}) as test_client:
         yield test_client
 
 

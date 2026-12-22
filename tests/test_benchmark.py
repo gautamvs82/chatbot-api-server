@@ -128,6 +128,7 @@ class RecordingServer:
 
     def __init__(self):
         self.sent, self.messages, self.conversations = [], [], 0
+        self.headers = {}
 
     def post(self, url, json=None, **kwargs):
         if url.endswith("/api/create-conversation"):
@@ -160,7 +161,7 @@ def test_a_user_waits_the_think_time_before_every_message_after_the_first(monkey
     server, sleeps = RecordingServer(), []
     monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
     monkeypatch.setattr("chatbot.benchmark.time.sleep", sleeps.append)
-    args = argparse.Namespace(url="http://server", conversations_per_user=2, think_time=30.0, timeout=10,
+    args = argparse.Namespace(url="http://server", auth_secret="benchmark-test-secret-benchmark-test", conversations_per_user=2, think_time=30.0, timeout=10,
                               scenario="llm")
     results = run_user(0, args, "run", threading.Barrier(1), start_offset=5.0)
     assert len(results) == 4 and all(result.ok for result in results)
@@ -173,9 +174,21 @@ def test_the_scenario_picks_the_messages(monkeypatch, scenario, scripts):
     server = RecordingServer()
     monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
     monkeypatch.setattr("chatbot.benchmark.time.sleep", lambda _: None)
-    args = argparse.Namespace(url="http://server", conversations_per_user=1, think_time=0.0, timeout=10,
+    args = argparse.Namespace(url="http://server", auth_secret="benchmark-test-secret-benchmark-test", conversations_per_user=1, think_time=0.0, timeout=10,
                               scenario=scenario)
     run_user(0, args, "run", threading.Barrier(1))
     # The first message of each script has no order id or address to fill in
     assert server.messages[0] == scripts[0][0]
     assert len(server.messages) == len(scripts[0])
+
+
+def test_each_customer_sends_a_token_made_for_their_username(monkeypatch):
+    import jwt
+    server = RecordingServer()
+    monkeypatch.setattr("chatbot.benchmark.requests.Session", lambda: server)
+    args = argparse.Namespace(url="http://server", auth_secret="benchmark-test-secret-benchmark-test",
+                              conversations_per_user=1, think_time=0.0, timeout=10, scenario="no-llm")
+    run_user(3, args, "run", threading.Barrier(1))
+    token = server.headers["Authorization"].removeprefix("Bearer ")
+    claims = jwt.decode(token, "benchmark-test-secret-benchmark-test", algorithms=["HS256"], issuer="chatbot-api")
+    assert claims["sub"] == "benchmark.run.3"

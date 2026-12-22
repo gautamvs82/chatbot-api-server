@@ -29,6 +29,7 @@ The conversations are saved in the database under users named benchmark.<run id>
 import argparse
 import json
 import math
+import os
 import random
 import statistics
 import threading
@@ -40,6 +41,8 @@ from datetime import datetime, timezone
 from typing import Optional
 
 import requests
+
+from .auth import create_access_token
 
 FALLBACK_REPLY = "Sorry, I couldn't process that just now. Please try again."
 # Values of the server's X-Chatbot-LLM header, see ChatBotConversation.llm_outcome
@@ -143,6 +146,10 @@ def run_user(user, args, run_id, start_barrier, start_offset=0.0):
     rng = random.Random(f"{run_id}-{user}")
     sent_any = False
     with requests.Session() as session:
+        # The API needs a token for the user. The benchmark makes its own from the signing secret, so its users
+        # needn't exist in the users table.
+        token, _ = create_access_token(username, args.auth_secret, minutes=max(60, int(args.timeout // 60) + 60))
+        session.headers["Authorization"] = f"Bearer {token}"
         start_barrier.wait()
         time.sleep(start_offset)
         for conversation in range(args.conversations_per_user):
@@ -305,8 +312,13 @@ def main(argv=None):
     parser.add_argument("--pause", type=float, default=10.0,
                         help="seconds between runs, for the server to finish the last one (default: %(default)s)")
     parser.add_argument("--no-warm-up", dest="warm_up", action="store_false", help="skip the warm-up conversation")
+    parser.add_argument("--auth-secret", default=os.environ.get("AUTH_SECRET"),
+                        help="the server's AUTH_SECRET, to make the customers' access tokens (default: the AUTH_SECRET "
+                             "environment variable)")
     parser.add_argument("--output", help="also save the results as JSON to this file")
     args = parser.parse_args(argv)
+    if not args.auth_secret:
+        parser.error("the server's AUTH_SECRET is needed: set the AUTH_SECRET environment variable or --auth-secret")
 
     if args.warm_up:
         warm_up(args)
@@ -322,7 +334,7 @@ def main(argv=None):
     print_report(summaries)
     if args.output:
         with open(args.output, "w") as output:
-            json.dump({"settings": {k: v for k, v in vars(args).items()}, "results": summaries}, output, indent=2)
+            json.dump({"settings": {k: v for k, v in vars(args).items() if k != "auth_secret"}, "results": summaries}, output, indent=2)
         print(f"\nSaved the results to {args.output}")
 
 
