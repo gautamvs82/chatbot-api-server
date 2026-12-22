@@ -2,7 +2,7 @@
 
 The browser only talks to this app, so the API needs no CORS settings for it. Run it with:
 
-    uv run python -m chatbot.web [--host HOST] [--port PORT] [--api-url URL]
+    uv run python -m chatbot.web [--host HOST] [--port PORT] [--api-url URL] [--ssl-certfile F --ssl-keyfile F]
 """
 import argparse
 import ssl
@@ -35,6 +35,9 @@ class WebSettings(BaseSettings):
     # A certificate (or CA certificate) file to trust for an https API server, e.g. its self-signed certificate. Empty:
     # the system's trusted authorities. The API's certificate is always checked.
     api_ca_cert: str = ""
+    # A certificate and its private key to serve this app over HTTPS. Both or neither; neither means plain HTTP.
+    ssl_certfile: str = ""
+    ssl_keyfile: str = ""
     # A reply can wait for the previous message in its conversation and then for the LLM
     api_timeout_seconds: float = 300
 
@@ -117,8 +120,19 @@ def main(argv=None):
     parser.add_argument("--api-ca-cert", default=settings.api_ca_cert,
                         help="certificate file to trust for an https API server, e.g. deploy/certs/server.crt "
                              "(default: the system's, or CHATBOT_WEB_API_CA_CERT)")
+    parser.add_argument("--ssl-certfile", default=settings.ssl_certfile,
+                        help="certificate to serve this app over HTTPS, with --ssl-keyfile "
+                             "(default: plain HTTP, or CHATBOT_WEB_SSL_CERTFILE)")
+    parser.add_argument("--ssl-keyfile", default=settings.ssl_keyfile,
+                        help="the certificate's private key (or CHATBOT_WEB_SSL_KEYFILE)")
     args = parser.parse_args(argv)
-    uvicorn.run(create_app(api_url=args.api_url, ca_cert=args.api_ca_cert), host=args.host, port=args.port)
+    if bool(args.ssl_certfile) != bool(args.ssl_keyfile):
+        parser.error("--ssl-certfile and --ssl-keyfile must be given together")
+    for name in ("ssl_certfile", "ssl_keyfile"):
+        if getattr(args, name) and not Path(getattr(args, name)).is_file():
+            parser.error("%s: no such file" % getattr(args, name))
+    tls = {"ssl_certfile": args.ssl_certfile, "ssl_keyfile": args.ssl_keyfile} if args.ssl_certfile else {}
+    uvicorn.run(create_app(api_url=args.api_url, ca_cert=args.api_ca_cert), host=args.host, port=args.port, **tls)
 
 
 

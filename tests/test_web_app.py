@@ -65,7 +65,7 @@ def run_main(monkeypatch, argv, env=None):
         monkeypatch.delenv(name, raising=False)
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
-    monkeypatch.setattr("chatbot.web.app.uvicorn.run", lambda app, host, port: calls.update(host=host, port=port))
+    monkeypatch.setattr("chatbot.web.app.uvicorn.run", lambda app, host, port, **tls: calls.update(host=host, port=port, **tls))
     main(argv)
     return calls
 
@@ -97,3 +97,21 @@ def test_warns_about_plain_http_to_another_host(capsys):
     create_app(api_url="http://localhost:5090")
     create_app(api_url="https://api.example.com")
     assert capsys.readouterr().out == ""
+
+
+def test_serves_https_when_given_a_certificate_and_key(monkeypatch, tmp_path):
+    cert, key = tmp_path / "s.crt", tmp_path / "s.key"
+    cert.write_text("c"), key.write_text("k")
+    calls = run_main(monkeypatch, ["--ssl-certfile", str(cert), "--ssl-keyfile", str(key)])
+    assert calls == {"host": "0.0.0.0", "port": 9233, "ssl_certfile": str(cert), "ssl_keyfile": str(key)}
+    env = {"CHATBOT_WEB_SSL_CERTFILE": str(cert), "CHATBOT_WEB_SSL_KEYFILE": str(key)}
+    assert run_main(monkeypatch, [], env)["ssl_keyfile"] == str(key)
+
+
+def test_a_certificate_needs_its_key_and_must_exist(monkeypatch, tmp_path):
+    cert = tmp_path / "s.crt"
+    cert.write_text("c")
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, ["--ssl-certfile", str(cert)])
+    with pytest.raises(SystemExit):
+        run_main(monkeypatch, ["--ssl-certfile", str(cert), "--ssl-keyfile", str(tmp_path / "missing.key")])

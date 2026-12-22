@@ -91,6 +91,7 @@ environment variables (also readable from `.env`); a flag wins over the variable
 | `--host` | `CHATBOT_WEB_HOST` | `0.0.0.0` | address to listen on, e.g. `127.0.0.1` for this machine only |
 | `--port` | `CHATBOT_WEB_PORT` | `9233` | port to listen on |
 | `--api-url` | `CHATBOT_WEB_API_URL` | `http://localhost:5090` | the chatbot API server, `https://...` for the Compose one |
+| `--ssl-certfile`, `--ssl-keyfile` | `CHATBOT_WEB_SSL_CERTFILE`, `CHATBOT_WEB_SSL_KEYFILE` | none | serve the app over HTTPS, see [HTTPS](#https) |
 | `--api-ca-cert` | `CHATBOT_WEB_API_CA_CERT` | system's | certificate to trust for an `https` API, see [HTTPS](#https) |
 
 The page passes its requests on to the API through the web app, so the API's `CORS_ALLOWED_ORIGINS` needs no change.
@@ -165,8 +166,15 @@ passes requests on to the API containers over the private Docker network, which 
   ```bash
   uv run python -m chatbot.web --api-url https://localhost:8443 --api-ca-cert deploy/certs/server.crt
   ```
-  Without `--api-ca-cert` it trusts the system's authorities, which is right for a certificate from a real CA. The
-  page itself is still served over HTTP on port 9233; put it behind your own TLS proxy to serve it over HTTPS.
+  Without `--api-ca-cert` it trusts the system's authorities, which is right for a certificate from a real CA.
+- **The web app's own port** serves plain HTTP unless it gets a certificate and its key, and then serves HTTPS on the
+  same host and port (default `0.0.0.0:9233`). The certificate from `generate.sh` works for `localhost`:
+  ```bash
+  uv run python -m chatbot.web --api-url https://localhost:8443 --api-ca-cert deploy/certs/server.crt \
+      --ssl-certfile deploy/certs/server.crt --ssl-keyfile deploy/certs/server.key
+  ```
+  and the chat is then at `https://localhost:9233`. The browser warns about a self-signed certificate until you trust
+  `server.crt`. Run `generate.sh` with the host name you'll use if the app is reached from other machines.
 
 ## The LLM
 
