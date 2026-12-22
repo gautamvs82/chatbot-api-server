@@ -40,8 +40,16 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    USER_NAME=<database user>
    PASSWORD=<database password>
    ```
+   and the secret that signs the login tokens, at least 32 characters, the same for every server process. The server
+   won't start without it:
+   ```
+   AUTH_SECRET=<output of: openssl rand -hex 32>
+   ```
    Optional settings, with their defaults:
    ```
+   AUTH_TOKEN_MINUTES=60          # how long a login token works
+   AUTH_MAX_FAILED_LOGINS=5       # wrong passwords in a row before the user is locked out
+   AUTH_LOCKOUT_MINUTES=15        # how long the lockout lasts
    DATABASE_PORT=5432
    DATABASE_ECHO=false            # true logs every SQL statement
    DATABASE_POOL_SIZE=10          # connections each server process keeps open
@@ -77,7 +85,34 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    `--reload` restarts the server whenever a file changes, which is handy while testing. Without it, stop the server
    (Ctrl+C) and start it again after switching branches or pulling, as it keeps running the code it started with.
 
-The frontend is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
+## Chatting in the browser
+
+**With Docker Compose** the chat page is part of the stack, at `https://localhost:9233`: log in with a user made in the
+Compose database (see [Authentication](#authentication)). nginx serves it over HTTPS with the same certificate as the
+API, and the `web` container calls the API through nginx, also over HTTPS, checking its certificate. The container gets
+only the public certificate, never the key. Run it as one container, as its logins are kept in its memory. The
+rest of this section is for running the page by hand, without Docker.
+
+`chatbot.web` is a small web app with a chat page. Start the API server (step 5), make a user (see [Authentication](#authentication)), then in another terminal:
+```bash
+uv run python -m chatbot.web
+```
+and open `http://localhost:9233`, where you log in. It listens on `0.0.0.0` port `9233` by default. Change that with flags or
+environment variables (also readable from `.env`); a flag wins over the variable:
+
+| Flag | Variable | Default | |
+|---|---|---|---|
+| `--host` | `CHATBOT_WEB_HOST` | `0.0.0.0` | address to listen on, e.g. `127.0.0.1` for this machine only |
+| `--port` | `CHATBOT_WEB_PORT` | `9233` | port to listen on |
+| `--api-url` | `CHATBOT_WEB_API_URL` | `http://localhost:5090` | the chatbot API server, `https://...` for the Compose one |
+| `--ssl-certfile`, `--ssl-keyfile` | `CHATBOT_WEB_SSL_CERTFILE`, `CHATBOT_WEB_SSL_KEYFILE` | none | serve the app over HTTPS, see [HTTPS](#https) |
+| `--api-ca-cert` | `CHATBOT_WEB_API_CA_CERT` | system's | certificate to trust for an `https` API, see [HTTPS](#https) |
+
+The page passes its requests on to the API through the web app, so the API's `CORS_ALLOWED_ORIGINS` needs no change.
+Conversations are saved under the name you log in with; "New chat" closes the conversation and starts another, and
+"Log out" ends the session.
+
+The frontend of your own is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
 separated by commas.
 
 Messages in the same conversation are processed one at a time, also across several server processes. A message sent
@@ -87,13 +122,18 @@ while the previous one is still being answered waits for it, and gets `409 Confl
 ## Running with Docker Compose
 
 `compose.yaml` runs the API the way it would be deployed: nginx in front of several API containers, each running
-several server processes, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on this
+several server processes, with PostgreSQL behind PgBouncer, plus the chat page (`web`) and Grafana. The LLM runs outside, by default the Ollama on this
 machine.
 ```bash
+deploy/certs/generate.sh                 # once: a self-signed certificate, see "HTTPS" below
+export CHATBOT_AUTH_SECRET=$(openssl rand -hex 32)   # or put it in .env; keep it, as users' logins depend on it
+export CHATBOT_GRAFANA_ADMIN_PASSWORD=<a password>   # for the dashboards, see "Observability"
 docker compose up --build -d
-curl http://localhost:8080/readyz        # {"status":"ready","database":"ok"}
+docker compose exec api python -m chatbot.users create alice      # asks for a password
+curl --cacert deploy/certs/server.crt https://localhost:8443/readyz   # {"status":"ready","database":"ok"}
 ```
-The API is then at `http://localhost:8080`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
+The API is then at `https://localhost:8443`, the chat page at `https://localhost:9233` and the dashboards at
+`https://localhost:8443/grafana/`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
 for example `CHATBOT_API_REPLICAS=4 docker compose up -d` (then `docker compose restart nginx`, which only looks up the
 API containers when it starts):
 
@@ -101,7 +141,12 @@ API containers when it starts):
 |---|---|---|
 | `CHATBOT_API_REPLICAS` | `2` | API containers |
 | `CHATBOT_API_WORKERS` | `2` | server processes in each API container |
-| `CHATBOT_PORT` | `8080` | port of the load balancer |
+| `CHATBOT_AUTH_SECRET` | none, required | signs the login tokens, see [Authentication](#authentication) |
+| `CHATBOT_AUTH_TOKEN_MINUTES` | `60` | how long a login token works |
+| `CHATBOT_GRAFANA_ADMIN_PASSWORD` | none, required | the `admin` password of Grafana, see [Observability](#observability) |
+| `CHATBOT_GRAFANA_DB_PASSWORD` | `grafana` | the password of Grafana's read-only database user |
+| `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer, for the API and Grafana |
+| `CHATBOT_WEB_PORT` | `9233` | HTTPS port of the chat page |
 | `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
 | `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
 | `CHATBOT_DB_NAME`, `CHATBOT_DB_USER`, `CHATBOT_DB_PASSWORD` | `chatbot` | the database in the `postgres` container |
@@ -123,6 +168,112 @@ API containers when it starts):
 - **Outside Compose:** `CORS_ALLOWED_ORIGINS` sets the frontend URLs, `WEB_CONCURRENCY` the number of server
   processes for `uvicorn` (without `--reload`), and a load balancer must pass streamed replies on without buffering
   them, as `deploy/nginx/nginx.conf` does.
+
+## Observability
+
+Compose also runs Grafana, with a dashboard, **Chatbot overview**, at `https://localhost:8443/grafana/` (through the
+load balancer, so over HTTPS; log in as `admin`). It shows, in India Standard Time:
+
+- **Daily unique customers**: distinct users with a successful login that day, plus today's count and the number of
+  logins. A customer is someone who logged in. The benchmark and integration tests make their own tokens and never log
+  in, so they aren't counted.
+- **LLM fallback rate**: the share of messages that needed the LLM but were answered from their keywords, because it
+  failed or timed out. Messages that never need it (closing messages and apologies) are left out. Over the selected
+  range, and per hour.
+- **p95 reply time**: how long customers wait from sending a message until the whole reply has arrived, 19 in 20 waits
+  being shorter. For all replies, and for the ones the LLM answered, per hour.
+
+The API records a row for each successful login (`login_event`) and for each message's reply (`turn_metric`: how it was
+handled and how long it took, nothing that identifies the customer), using the database's clock. Nothing is recorded
+for what happened before this was added.
+
+- **Admin password.** `CHATBOT_GRAFANA_ADMIN_PASSWORD` is required, and only sets the password when Grafana first
+  creates its data. To change it later:
+  `docker compose exec grafana grafana cli --homepath /usr/share/grafana admin reset-admin-password <new password>`.
+- **Grafana can't see your data.** It connects as `grafana_ro`, a database user that can only read two aggregated
+  views in the `observability` schema: no conversations, no users, no password hashes, and no writing. The
+  `observability-setup` service makes the user each time you start the stack. Change its password with
+  `CHATBOT_GRAFANA_DB_PASSWORD`, which is only reachable inside the Compose network.
+- **The dashboard is provisioned from files**, `deploy/grafana/dashboards/chatbot.json`, and can't be edited in
+  Grafana. Change the file and run `docker compose restart grafana`, or save a copy in Grafana for your own panels.
+  The views are in `OBSERVABILITY_SQL` in `src/chatbot/relational_database.py`.
+- **Retention.** The two tables grow by a row per login and per message and are never deleted. They're small, but
+  `DELETE FROM turn_metric WHERE at < now() - interval '1 year'` keeps them in check if you want that.
+
+## Authentication
+
+Every endpoint of the API except `/healthz`, `/readyz` and `/api/login` needs a login token, and a user only reaches
+their own conversations.
+
+- **Users** are made by an operator, so nobody can sign themselves up:
+  ```bash
+  uv run python -m chatbot.users create alice        # asks for the password (8 characters or more)
+  uv run python -m chatbot.users set-password alice  # also lifts a lockout
+  uv run python -m chatbot.users delete alice        # their saved conversations stay
+  uv run python -m chatbot.users list
+  ```
+  Passwords are stored as salted scrypt hashes.
+- **Make users in the database of the API that will log them in.** The command above uses the database in `.env`, which
+  is the one for an API started with `uv run uvicorn ...`. The Compose stack has its own PostgreSQL, so for that API
+  run the command inside it, where it asks for the password:
+  ```bash
+  docker compose exec api python -m chatbot.users create alice
+  ```
+  (Compose needs `CHATBOT_AUTH_SECRET` set for any `docker compose` command; for `exec` any 32+ character value will do,
+  as it doesn't touch the running containers.) A user made in one database can't log in to the other API, and it shows
+  up as "Invalid username or password". `list` shows which users the database you're talking to has.
+- **Login:** `POST /api/login` with `{"username": ..., "password": ...}` returns `{"access_token": ..., "expires_in":
+  ...}`. Send the token on the other endpoints as `Authorization: Bearer <token>`. It is a signed JWT (HS256, made with
+  `AUTH_SECRET`), and works for `AUTH_TOKEN_MINUTES`. A missing, forged or expired token gets `401`.
+- **Who you are comes from the token.** The `username` in a request body must be the token's user, or the request
+  gets `403`.
+- **Wrong passwords** are counted per user: after `AUTH_MAX_FAILED_LOGINS` in a row the user is locked out for
+  `AUTH_LOCKOUT_MINUTES`, and nginx limits logins to 30 a minute per address. A wrong password, an unknown user and a
+  lockout get the same answer, in the same time, so they can't be told apart. The trade-off: someone who knows a
+  username can keep that user locked out. `set-password` lifts it.
+- **The web app** logs users in at `/auth/login` and keeps the API's token to itself, in a server-side session. The
+  browser only gets an `HttpOnly`, `SameSite=Strict` session cookie (`Secure` on HTTPS). Requests from other sites are
+  refused. Sessions live in the web app's memory, so run one process, and a restart logs everyone out. The cookie is
+  `Secure` when the page is served over HTTPS; behind your own TLS proxy set `CHATBOT_WEB_COOKIE_SECURE=true`.
+- **The benchmark** makes its own tokens from the secret: `AUTH_SECRET=... uv run python -m chatbot.benchmark ...`, or
+  `--auth-secret`. Its customers needn't be users. The integration tests do the same for `integration.test`.
+- **Limits.** A token can't be taken back before it ends, so a deleted user's token works until then: keep
+  `AUTH_TOKEN_MINUTES` short, or change `AUTH_SECRET` to end every login at once. Changing the secret logs everyone out.
+  Use HTTPS, or passwords and tokens travel in the clear.
+
+## HTTPS
+
+The load balancer in Compose only speaks HTTPS (TLS 1.2 and 1.3): nothing listens on plain HTTP. It terminates TLS and
+passes requests on to the API containers over the private Docker network, which isn't published to the host.
+
+- **Certificate.** `deploy/certs/generate.sh` makes a self-signed one, valid for `localhost`, `127.0.0.1` and `::1` and
+  for a year, in `deploy/certs/server.crt` and `server.key` (git-ignored). For another host name, pass it:
+  `deploy/certs/generate.sh api.example.com`. For a real deployment save a certificate from your CA or Let's Encrypt
+  under the same two names. After replacing it, run `docker compose restart nginx`.
+- **A certificate made before the chat page was added to Compose** doesn't cover the name `nginx`, which the `web`
+  container calls the API by, so its logins fail with a certificate error. Delete the two files, run `generate.sh`
+  again and run `docker compose restart nginx`. Anything that trusted the old `server.crt`, such as a browser or a web
+  app started by hand, needs the new one.
+- **Callers must trust it.** A self-signed certificate is its own CA, so give `server.crt` to the caller:
+  `curl --cacert deploy/certs/server.crt https://localhost:8443/...`, `REQUESTS_CA_BUNDLE=deploy/certs/server.crt` for
+  the benchmark (with `--url https://localhost:8443`), or `--api-ca-cert` for the web app below. Certificates are
+  always verified; there is no option to turn that off.
+- **Without Compose,** uvicorn can serve HTTPS itself:
+  `uv run uvicorn chatbot.main:app --host 0.0.0.0 --port 5090 --ssl-certfile deploy/certs/server.crt --ssl-keyfile deploy/certs/server.key`.
+- **The web app** talks to the API over HTTPS when given an `https://` URL, and prints a warning for plain HTTP to
+  anything but this machine:
+  ```bash
+  uv run python -m chatbot.web --api-url https://localhost:8443 --api-ca-cert deploy/certs/server.crt
+  ```
+  Without `--api-ca-cert` it trusts the system's authorities, which is right for a certificate from a real CA.
+- **The web app's own port** serves plain HTTP unless it gets a certificate and its key, and then serves HTTPS on the
+  same host and port (default `0.0.0.0:9233`). The certificate from `generate.sh` works for `localhost`:
+  ```bash
+  uv run python -m chatbot.web --api-url https://localhost:8443 --api-ca-cert deploy/certs/server.crt \
+      --ssl-certfile deploy/certs/server.crt --ssl-keyfile deploy/certs/server.key
+  ```
+  and the chat is then at `https://localhost:9233`. The browser warns about a self-signed certificate until you trust
+  `server.crt`. Run `generate.sh` with the host name you'll use if the app is reached from other machines.
 
 ## The LLM
 

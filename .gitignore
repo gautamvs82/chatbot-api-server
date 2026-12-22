@@ -54,3 +54,7 @@ htmlcov/
 # Operating System Files
 .DS_Store
 Thumbs.db
+
+# TLS certificates made by deploy/certs/generate.sh
+deploy/certs/*.crt
+deploy/certs/*.key

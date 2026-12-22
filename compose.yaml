@@ -1,9 +1,12 @@
 # The API behind a load balancer, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on
 # this machine. Start it with:
 #
+#   deploy/certs/generate.sh
+#   export CHATBOT_AUTH_SECRET=$(openssl rand -hex 32)    # or put it in .env
 #   docker compose up --build -d
+#   docker compose exec api python -m chatbot.users create <username>
 #
-# The API is then at http://localhost:8080. The settings below can be changed with CHATBOT_* variables in the shell
+# The API is then at https://localhost:8443, and the chat page at https://localhost:9233. The settings below can be changed with CHATBOT_* variables in the shell
 # or in .env. They have their own names, so the .env settings for running the server outside Docker don't leak in.
 name: chatbot
 
@@ -48,6 +51,9 @@ services:
       DATABASE_MAX_OVERFLOW: "5"
       # Server processes per container
       WEB_CONCURRENCY: ${CHATBOT_API_WORKERS:-2}
+      # Signs the access tokens: the same in every API container, kept secret. Make one with: openssl rand -hex 32
+      AUTH_SECRET: ${CHATBOT_AUTH_SECRET:?Set CHATBOT_AUTH_SECRET to a random string of at least 32 characters, e.g. from openssl rand -hex 32}
+      AUTH_TOKEN_MINUTES: ${CHATBOT_AUTH_TOKEN_MINUTES:-60}
       LLM_PROVIDER: ${CHATBOT_LLM_PROVIDER:-ollama}
       LLM_MODEL: ${CHATBOT_LLM_MODEL:-llama3.2:3b}
       # The Ollama on this machine must listen on an address containers can reach, see the README
@@ -62,15 +68,94 @@ services:
       pgbouncer:
         condition: service_healthy
 
-  nginx:
-    image: nginx:1.29-alpine
-    ports:
-      - "${CHATBOT_PORT:-8080}:80"
+  # Gives Grafana a database user that can only read the aggregated observability views. Waits for the API, which
+  # makes the views when it starts, and runs once.
+  observability-setup:
+    image: postgres:18-alpine
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${CHATBOT_DB_NAME:-chatbot}
+      PGUSER: ${CHATBOT_DB_USER:-chatbot}
+      PGPASSWORD: ${CHATBOT_DB_PASSWORD:-chatbot}
+      GRAFANA_DB_PASSWORD: ${CHATBOT_GRAFANA_DB_PASSWORD:-grafana}
     volumes:
-      - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/grafana/setup.sql:/setup.sql:ro
+    entrypoint: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v gpw=\"$$GRAFANA_DB_PASSWORD\" -f /setup.sql"]
     depends_on:
       api:
         condition: service_healthy
 
+  # The dashboards, at https://localhost:8443/grafana/ through the load balancer, so they are served over HTTPS too
+  grafana:
+    image: grafana/grafana-oss:12.4.3
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${CHATBOT_GRAFANA_ADMIN_PASSWORD:?Set CHATBOT_GRAFANA_ADMIN_PASSWORD to the password for logging in to Grafana}
+      GF_SERVER_ROOT_URL: https://localhost:${CHATBOT_HTTPS_PORT:-8443}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DATE_FORMATS_DEFAULT_TIMEZONE: Asia/Kolkata
+      GRAFANA_DB_NAME: ${CHATBOT_DB_NAME:-chatbot}
+      GRAFANA_DB_PASSWORD: ${CHATBOT_GRAFANA_DB_PASSWORD:-grafana}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/grafana/api/health | grep -q ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      observability-setup:
+        condition: service_completed_successfully
+
+  # The chat page, at https://localhost:9233 through the load balancer. It is the same image as the API, and sends its
+  # requests on to the API through the load balancer, over HTTPS. Keep it at one container: its logins live in its
+  # memory. It gets the certificate to check the API's by, never the private key.
+  web:
+    build: .
+    command: ["python", "-m", "chatbot.web"]
+    environment:
+      CHATBOT_WEB_HOST: 0.0.0.0
+      CHATBOT_WEB_PORT: "9233"
+      CHATBOT_WEB_API_URL: https://nginx
+      CHATBOT_WEB_API_CA_CERT: /certs/server.crt
+      # The page reaches the browser over HTTPS from the load balancer, so its cookie is only for HTTPS
+      CHATBOT_WEB_COOKIE_SECURE: "true"
+    volumes:
+      - ./deploy/certs/server.crt:/certs/server.crt:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9233/healthz', timeout=4)"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    # No dependency on nginx: it starts after this, and the API calls only begin with the first login
+
+  nginx:
+    image: nginx:1.29-alpine
+    ports:
+      - "${CHATBOT_HTTPS_PORT:-8443}:443"
+      - "${CHATBOT_WEB_PORT:-9233}:9233"
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/certs/server.crt:/etc/nginx/certs/server.crt:ro
+      - ./deploy/certs/server.key:/etc/nginx/certs/server.key:ro
+    depends_on:
+      api:
+        condition: service_healthy
+      grafana:
+        condition: service_healthy
+      web:
+        condition: service_healthy
+
 volumes:
   postgres-data:
+  grafana-data:

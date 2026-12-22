@@ -4,7 +4,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Optional, Annotated, Union, Literal
 
-from sqlalchemy import Column, DateTime, ForeignKeyConstraint, Index, delete, func, text
+from sqlalchemy import Column, DateTime, ForeignKeyConstraint, Index, case, delete, func, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import URL
 from sqlmodel import create_engine, SQLModel, Field, JSON, Session, select
@@ -80,6 +80,55 @@ class ConversationState(SQLModel, table=True):
     conversation_id: Optional[str] = Field(primary_key=True)
     chat_bot_state: Optional[ChatBotState] = Field(default={}, sa_type=JSON)
 
+class User(SQLModel, table=True):
+    # Someone who can log in. Created with `python -m chatbot.users`, never through the API.
+    username: str = Field(primary_key=True)
+    # "scrypt$n$r$p$salt$hash", see chatbot.auth.hash_password
+    password_hash: str
+    # Wrong passwords since the last good login, and until when the user is locked out after too many
+    failed_logins: int = 0
+    locked_until: Optional[datetime] = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
+
+class LoginEvent(SQLModel, table=True):
+    # One row per successful login, with the database's clock. A customer is someone who logged in, so the daily unique
+    # customers are the distinct usernames per day (see the observability views).
+    __tablename__ = "login_event"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    username: str
+    logged_in_at: Optional[datetime] = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True))
+
+class TurnMetric(SQLModel, table=True):
+    # One row per message the customer sent that got a reply stream: how it was handled and how long the customer
+    # waited, from the request arriving until the reply was complete. No username: nothing here identifies anyone.
+    __tablename__ = "turn_metric"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    at: Optional[datetime] = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True))
+    # "answered", "keyword-fallback", "failed" or "not-needed", as in the X-Chatbot-LLM header
+    llm_outcome: str
+    # Milliseconds to the first reply message, and to the whole reply. Empty when the stream was cut off.
+    first_reply_ms: Optional[int] = None
+    full_reply_ms: Optional[int] = None
+    completed: bool = True
+
+# What Grafana reads, through a database user that can only see this schema. Views, so it never needs access to the
+# tables themselves: users' password hashes stay out of reach. Days are in India Standard Time.
+OBSERVABILITY_SQL = """
+CREATE SCHEMA IF NOT EXISTS observability;
+
+CREATE OR REPLACE VIEW observability.daily_unique_customers AS
+SELECT (logged_in_at AT TIME ZONE 'Asia/Kolkata')::date AS day_ist,
+       count(DISTINCT username) AS customers,
+       count(*) AS logins
+FROM public.login_event
+GROUP BY 1;
+
+CREATE OR REPLACE VIEW observability.turns AS
+SELECT at, llm_outcome, first_reply_ms, full_reply_ms, completed
+FROM public.turn_metric;
+"""
+
 class ConversationTurnLock(SQLModel, table=True):
     # Held while a message in the conversation is being processed, so two messages can't both load the same state and
     # then overwrite each other's changes. It works across server processes, and expires in case one dies mid-turn.
@@ -126,6 +175,7 @@ class RelationalDatabase:
         with self.engine.begin() as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": self.CREATE_TABLES_LOCK_KEY})
             SQLModel.metadata.create_all(connection)
+            connection.execute(text(OBSERVABILITY_SQL))
 
     def is_reachable(self):
         with self.engine.connect() as connection:
@@ -250,6 +300,74 @@ class RelationalDatabase:
                                                        ConversationTurnLock.token == token)
         with Session(self.engine) as session:
             session.exec(statement)
+            session.commit()
+
+    # Users and logins
+
+    def record_login(self, username):
+        with Session(self.engine) as session:
+            session.add(LoginEvent(username=username))
+            session.commit()
+
+    def record_turn(self, llm_outcome, first_reply_ms, full_reply_ms, completed):
+        with Session(self.engine) as session:
+            session.add(TurnMetric(llm_outcome=llm_outcome, first_reply_ms=first_reply_ms,
+                                   full_reply_ms=full_reply_ms, completed=completed))
+            session.commit()
+
+    def create_user(self, username, password_hash):
+        """Returns False if the user already exists."""
+        statement = insert(User).values(username=username, password_hash=password_hash)
+        statement = statement.on_conflict_do_nothing(index_elements=["username"]).returning(User.username)
+        with Session(self.engine) as session:
+            created = session.exec(statement).first()
+            session.commit()
+        return created is not None
+
+    def set_user_password(self, username, password_hash):
+        """Also lifts a lockout. Returns False if there is no such user."""
+        statement = update(User).where(User.username == username).values(
+            password_hash=password_hash, failed_logins=0, locked_until=None).returning(User.username)
+        with Session(self.engine) as session:
+            changed = session.exec(statement).first()
+            session.commit()
+        return changed is not None
+
+    def delete_user(self, username):
+        with Session(self.engine) as session:
+            deleted = session.exec(delete(User).where(User.username == username).returning(User.username)).first()
+            session.commit()
+        return deleted is not None
+
+    def list_users(self):
+        with Session(self.engine) as session:
+            return [(user.username, user.locked_until) for user in session.exec(select(User).order_by(User.username))]
+
+    def get_user(self, username):
+        with Session(self.engine) as session:
+            return session.get(User, username)
+
+    def is_user_locked(self, username):
+        statement = select(User.username).where(User.username == username, User.locked_until > func.now())
+        with Session(self.engine) as session:
+            return session.exec(statement).first() is not None
+
+    def record_failed_login(self, username, max_failures, lockout_minutes):
+        """Counts a wrong password, and locks the user out at max_failures in a row. One statement, so processes
+        counting at the same time can't lose an attempt."""
+        # A lockout that has ended gives a fresh set of attempts
+        failures = case((User.locked_until < func.now(), 1), else_=User.failed_logins + 1)
+        statement = update(User).where(User.username == username).values(
+            failed_logins=failures,
+            locked_until=case((failures >= max_failures, func.now() + timedelta(minutes=lockout_minutes)),
+                              else_=User.locked_until))
+        with Session(self.engine) as session:
+            session.exec(statement)
+            session.commit()
+
+    def record_successful_login(self, username):
+        with Session(self.engine) as session:
+            session.exec(update(User).where(User.username == username).values(failed_logins=0, locked_until=None))
             session.commit()
 
 if __name__ == "__main2__":

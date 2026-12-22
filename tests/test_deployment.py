@@ -12,6 +12,7 @@ from chatbot.main import app
 
 @pytest.fixture
 def database(monkeypatch):
+    monkeypatch.setenv("AUTH_SECRET", "x" * 32)
     database = MagicMock()
     monkeypatch.setattr(relational_database.RelationalDatabase, "get_instance", lambda: database)
     # Starting the app would otherwise warm up the real model
@@ -66,3 +67,35 @@ def test_prepared_statements_can_be_turned_off_for_pgbouncer(monkeypatch, prepar
     assert create_engine.call_args.kwargs["connect_args"] == connect_args
     url = create_engine.call_args.args[0]
     assert (url.host, url.database) == ("db", "chatbot")
+
+
+def test_load_balancer_only_serves_https():
+    from pathlib import Path
+    nginx = Path("deploy/nginx/nginx.conf").read_text()
+    listens = re.findall(r"^\s*listen\s+([^;]+);", nginx, re.MULTILINE)
+    # The API and Grafana, and the web app's page. All HTTPS, none plain.
+    assert listens == ["443 ssl", "9233 ssl"]
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in nginx
+    compose = Path("compose.yaml").read_text()
+    assert ":443\"" in compose and ":80\"" not in compose
+    # The key is only ever mounted, never copied into an image or committed
+    gitignore = Path(".gitignore").read_text()
+    assert "deploy/certs/*.key" in gitignore and "deploy/certs/*.crt" in gitignore
+
+
+def test_the_web_container_only_gets_the_public_certificate_and_no_port_of_its_own():
+    from pathlib import Path
+    compose = Path("compose.yaml").read_text()
+    web = compose.split("\n  web:")[1].split("\n  nginx:")[0]
+    assert "ports:" not in web, "it is reached through the load balancer"
+    assert "server.key" not in web, "the private key stays with the load balancer"
+    assert "./deploy/certs/server.crt:/certs/server.crt:ro" in web
+    assert "CHATBOT_WEB_API_URL: https://" in web, "it calls the API over HTTPS"
+    assert 'CHATBOT_WEB_COOKIE_SECURE: "true"' in web
+    # nginx must pass the port on in Host, or the web app refuses the browser's own requests as cross-site
+    assert "proxy_set_header Host $http_host;" in Path("deploy/nginx/nginx.conf").read_text()
+
+
+def test_the_certificate_script_covers_the_name_the_web_container_uses():
+    from pathlib import Path
+    assert "DNS:nginx" in Path("deploy/certs/generate.sh").read_text()
