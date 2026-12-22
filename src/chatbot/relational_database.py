@@ -89,6 +89,46 @@ class User(SQLModel, table=True):
     failed_logins: int = 0
     locked_until: Optional[datetime] = Field(default=None, sa_column=Column(DateTime(timezone=True), nullable=True))
 
+class LoginEvent(SQLModel, table=True):
+    # One row per successful login, with the database's clock. A customer is someone who logged in, so the daily unique
+    # customers are the distinct usernames per day (see the observability views).
+    __tablename__ = "login_event"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    username: str
+    logged_in_at: Optional[datetime] = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True))
+
+class TurnMetric(SQLModel, table=True):
+    # One row per message the customer sent that got a reply stream: how it was handled and how long the customer
+    # waited, from the request arriving until the reply was complete. No username: nothing here identifies anyone.
+    __tablename__ = "turn_metric"
+    id: Optional[int] = Field(default=None, primary_key=True)
+    at: Optional[datetime] = Field(default=None, sa_column=Column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True))
+    # "answered", "keyword-fallback", "failed" or "not-needed", as in the X-Chatbot-LLM header
+    llm_outcome: str
+    # Milliseconds to the first reply message, and to the whole reply. Empty when the stream was cut off.
+    first_reply_ms: Optional[int] = None
+    full_reply_ms: Optional[int] = None
+    completed: bool = True
+
+# What Grafana reads, through a database user that can only see this schema. Views, so it never needs access to the
+# tables themselves: users' password hashes stay out of reach. Days are in India Standard Time.
+OBSERVABILITY_SQL = """
+CREATE SCHEMA IF NOT EXISTS observability;
+
+CREATE OR REPLACE VIEW observability.daily_unique_customers AS
+SELECT (logged_in_at AT TIME ZONE 'Asia/Kolkata')::date AS day_ist,
+       count(DISTINCT username) AS customers,
+       count(*) AS logins
+FROM public.login_event
+GROUP BY 1;
+
+CREATE OR REPLACE VIEW observability.turns AS
+SELECT at, llm_outcome, first_reply_ms, full_reply_ms, completed
+FROM public.turn_metric;
+"""
+
 class ConversationTurnLock(SQLModel, table=True):
     # Held while a message in the conversation is being processed, so two messages can't both load the same state and
     # then overwrite each other's changes. It works across server processes, and expires in case one dies mid-turn.
@@ -135,6 +175,7 @@ class RelationalDatabase:
         with self.engine.begin() as connection:
             connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": self.CREATE_TABLES_LOCK_KEY})
             SQLModel.metadata.create_all(connection)
+            connection.execute(text(OBSERVABILITY_SQL))
 
     def is_reachable(self):
         with self.engine.connect() as connection:
@@ -262,6 +303,17 @@ class RelationalDatabase:
             session.commit()
 
     # Users and logins
+
+    def record_login(self, username):
+        with Session(self.engine) as session:
+            session.add(LoginEvent(username=username))
+            session.commit()
+
+    def record_turn(self, llm_outcome, first_reply_ms, full_reply_ms, completed):
+        with Session(self.engine) as session:
+            session.add(TurnMetric(llm_outcome=llm_outcome, first_reply_ms=first_reply_ms,
+                                   full_reply_ms=full_reply_ms, completed=completed))
+            session.commit()
 
     def create_user(self, username, password_hash):
         """Returns False if the user already exists."""

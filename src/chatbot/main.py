@@ -1,11 +1,15 @@
+import json
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import jwt
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
+import anyio
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 from sse_starlette.sse import EventSourceResponse
 from starlette.background import BackgroundTask
 import uvicorn
@@ -116,8 +120,45 @@ def login(request_payload: LoginRequest) -> LoginResponse:
         database.record_failed_login(user.username, settings.max_failed_logins, settings.lockout_minutes)
         raise invalid
     database.record_successful_login(user.username)
+    try:
+        database.record_login(user.username)
+    except Exception as e:
+        # The dashboard misses a login, which matters less than the customer being unable to log in
+        print("Couldn't record the login:", e)
     token, expires_in = create_access_token(user.username, settings.secret, settings.token_minutes)
     return LoginResponse(username=user.username, access_token=token, expires_in=expires_in)
+
+
+async def record_turn_metrics(stream, started, llm_outcome):
+    """Passes the reply stream on, and then records how it was handled and how long the customer waited for it.
+    `started` is when the request arrived, so the wait includes queueing on the conversation's turn and the LLM call."""
+    first_reply = None
+    completed = False
+    try:
+        async for event in stream:
+            if first_reply is None and _is_reply_message(event):
+                first_reply = time.perf_counter() - started
+            yield event
+        completed = True
+    finally:
+        finished = time.perf_counter() - started
+        # Shielded, since a client that disconnects cancels the stream and would otherwise cancel this too
+        with anyio.CancelScope(shield=True):
+            try:
+                await stream.aclose()
+                await run_in_threadpool(
+                    RelationalDatabase.get_instance().record_turn, llm_outcome,
+                    None if first_reply is None else round(first_reply * 1000),
+                    round(finished * 1000) if completed else None, completed)
+            except Exception as e:
+                print("Couldn't record the turn's metrics:", e)
+
+
+def _is_reply_message(event):
+    try:
+        return json.loads(event).get("event") == "message-update"
+    except (TypeError, ValueError, AttributeError):
+        return False
 
 
 class CreateConversationRequest(BaseModel):
@@ -179,6 +220,7 @@ def create_conversation(request_payload: CreateConversationRequest,
 @app.post("/api/update-conversation")
 # A plain def, so FastAPI runs it in the threadpool: the database and the LLM calls in it block
 def update_conversation(request_payload: UpdateConversationRequest, user: str = Depends(authenticated_user)):
+    started = time.perf_counter()
     require_own_username(user, request_payload.username)
     if request_payload is None or request_payload.username is None or request_payload.conversation_id is None \
             or request_payload.message_id is None or request_payload.message is None or request_payload.sent_at is None:
@@ -198,12 +240,15 @@ def update_conversation(request_payload: UpdateConversationRequest, user: str = 
             raise
         # The stream releases the turn lock when it ends. The background task also releases it if the client
         # disconnects before the stream starts.
+        llm_outcome = chatbot_conversation.llm_outcome or "unknown"
         return EventSourceResponse(
-            chatbot_conversation.generate_responses(request_payload.username, request_payload.conversation_id),
+            record_turn_metrics(
+                chatbot_conversation.generate_responses(request_payload.username, request_payload.conversation_id),
+                started, llm_outcome),
             background=BackgroundTask(chatbot_conversation.unlock_turn, request_payload.username,
                                       request_payload.conversation_id),
             # How the message was handled, for monitoring and benchmarks. See ChatBotConversation.llm_outcome.
-            headers={"X-Chatbot-LLM": chatbot_conversation.llm_outcome or "unknown"})
+            headers={"X-Chatbot-LLM": llm_outcome})
     except HTTPException as e:
         print("Exception while updating conversation: ", e)
         raise HTTPException(status_code=e.status_code, detail=e.detail)

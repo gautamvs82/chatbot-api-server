@@ -68,6 +68,54 @@ services:
       pgbouncer:
         condition: service_healthy
 
+  # Gives Grafana a database user that can only read the aggregated observability views. Waits for the API, which
+  # makes the views when it starts, and runs once.
+  observability-setup:
+    image: postgres:18-alpine
+    restart: "no"
+    environment:
+      PGHOST: postgres
+      PGDATABASE: ${CHATBOT_DB_NAME:-chatbot}
+      PGUSER: ${CHATBOT_DB_USER:-chatbot}
+      PGPASSWORD: ${CHATBOT_DB_PASSWORD:-chatbot}
+      GRAFANA_DB_PASSWORD: ${CHATBOT_GRAFANA_DB_PASSWORD:-grafana}
+    volumes:
+      - ./deploy/grafana/setup.sql:/setup.sql:ro
+    entrypoint: ["sh", "-c", "psql -v ON_ERROR_STOP=1 -v gpw=\"$$GRAFANA_DB_PASSWORD\" -f /setup.sql"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # The dashboards, at https://localhost:8443/grafana/ through the load balancer, so they are served over HTTPS too
+  grafana:
+    image: grafana/grafana-oss:12.4.3
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${CHATBOT_GRAFANA_ADMIN_PASSWORD:?Set CHATBOT_GRAFANA_ADMIN_PASSWORD to the password for logging in to Grafana}
+      GF_SERVER_ROOT_URL: https://localhost:${CHATBOT_HTTPS_PORT:-8443}/grafana/
+      GF_SERVER_SERVE_FROM_SUB_PATH: "true"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_DATE_FORMATS_DEFAULT_TIMEZONE: Asia/Kolkata
+      GRAFANA_DB_NAME: ${CHATBOT_DB_NAME:-chatbot}
+      GRAFANA_DB_PASSWORD: ${CHATBOT_GRAFANA_DB_PASSWORD:-grafana}
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:3000/grafana/api/health | grep -q ok"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    depends_on:
+      observability-setup:
+        condition: service_completed_successfully
+
   nginx:
     image: nginx:1.29-alpine
     ports:
@@ -79,6 +127,9 @@ services:
     depends_on:
       api:
         condition: service_healthy
+      grafana:
+        condition: service_healthy
 
 volumes:
   postgres-data:
+  grafana-data:

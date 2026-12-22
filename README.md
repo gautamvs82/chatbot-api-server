@@ -121,6 +121,7 @@ machine.
 ```bash
 deploy/certs/generate.sh                 # once: a self-signed certificate, see "HTTPS" below
 export CHATBOT_AUTH_SECRET=$(openssl rand -hex 32)   # or put it in .env; keep it, as users' logins depend on it
+export CHATBOT_GRAFANA_ADMIN_PASSWORD=<a password>   # for the dashboards, see "Observability"
 docker compose up --build -d
 docker compose exec api python -m chatbot.users create alice      # asks for a password
 curl --cacert deploy/certs/server.crt https://localhost:8443/readyz   # {"status":"ready","database":"ok"}
@@ -135,6 +136,8 @@ API containers when it starts):
 | `CHATBOT_API_WORKERS` | `2` | server processes in each API container |
 | `CHATBOT_AUTH_SECRET` | none, required | signs the login tokens, see [Authentication](#authentication) |
 | `CHATBOT_AUTH_TOKEN_MINUTES` | `60` | how long a login token works |
+| `CHATBOT_GRAFANA_ADMIN_PASSWORD` | none, required | the `admin` password of Grafana, see [Observability](#observability) |
+| `CHATBOT_GRAFANA_DB_PASSWORD` | `grafana` | the password of Grafana's read-only database user |
 | `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer |
 | `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
 | `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
@@ -157,6 +160,37 @@ API containers when it starts):
 - **Outside Compose:** `CORS_ALLOWED_ORIGINS` sets the frontend URLs, `WEB_CONCURRENCY` the number of server
   processes for `uvicorn` (without `--reload`), and a load balancer must pass streamed replies on without buffering
   them, as `deploy/nginx/nginx.conf` does.
+
+## Observability
+
+Compose also runs Grafana, with a dashboard, **Chatbot overview**, at `https://localhost:8443/grafana/` (through the
+load balancer, so over HTTPS; log in as `admin`). It shows, in India Standard Time:
+
+- **Daily unique customers**: distinct users with a successful login that day, plus today's count and the number of
+  logins. A customer is someone who logged in. The benchmark and integration tests make their own tokens and never log
+  in, so they aren't counted.
+- **LLM fallback rate**: the share of messages that needed the LLM but were answered from their keywords, because it
+  failed or timed out. Messages that never need it (closing messages and apologies) are left out. Over the selected
+  range, and per hour.
+- **p95 reply time**: how long customers wait from sending a message until the whole reply has arrived, 19 in 20 waits
+  being shorter. For all replies, and for the ones the LLM answered, per hour.
+
+The API records a row for each successful login (`login_event`) and for each message's reply (`turn_metric`: how it was
+handled and how long it took, nothing that identifies the customer), using the database's clock. Nothing is recorded
+for what happened before this was added.
+
+- **Admin password.** `CHATBOT_GRAFANA_ADMIN_PASSWORD` is required, and only sets the password when Grafana first
+  creates its data. To change it later:
+  `docker compose exec grafana grafana cli --homepath /usr/share/grafana admin reset-admin-password <new password>`.
+- **Grafana can't see your data.** It connects as `grafana_ro`, a database user that can only read two aggregated
+  views in the `observability` schema: no conversations, no users, no password hashes, and no writing. The
+  `observability-setup` service makes the user each time you start the stack. Change its password with
+  `CHATBOT_GRAFANA_DB_PASSWORD`, which is only reachable inside the Compose network.
+- **The dashboard is provisioned from files**, `deploy/grafana/dashboards/chatbot.json`, and can't be edited in
+  Grafana. Change the file and run `docker compose restart grafana`, or save a copy in Grafana for your own panels.
+  The views are in `OBSERVABILITY_SQL` in `src/chatbot/relational_database.py`.
+- **Retention.** The two tables grow by a row per login and per message and are never deleted. They're small, but
+  `DELETE FROM turn_metric WHERE at < now() - interval '1 year'` keeps them in check if you want that.
 
 ## Authentication
 

@@ -118,6 +118,19 @@ def test_login_gives_a_token_for_the_user(client, database):
     database.record_successful_login.assert_called_once_with("alice")
 
 
+def test_a_successful_login_is_recorded_for_the_dashboard_and_a_failed_one_is_not(client, database):
+    login(client, password="wrong")
+    login(client, username="mallory")
+    database.record_login.assert_not_called()
+    login(client)
+    database.record_login.assert_called_once_with("alice")
+
+
+def test_a_login_works_even_if_it_cant_be_recorded(client, database):
+    database.record_login.side_effect = RuntimeError("database went away")
+    assert login(client).status_code == 200
+
+
 def test_every_failed_login_looks_the_same(client, database):
     wrong_password = login(client, password="wrong")
     unknown_user = login(client, username="mallory")

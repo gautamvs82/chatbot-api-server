@@ -1,0 +1,389 @@
+{
+  "uid": "chatbot-overview",
+  "title": "Chatbot overview",
+  "tags": [
+    "chatbot"
+  ],
+  "timezone": "Asia/Kolkata",
+  "schemaVersion": 39,
+  "version": 1,
+  "editable": false,
+  "refresh": "1m",
+  "time": {
+    "from": "now-14d",
+    "to": "now"
+  },
+  "graphTooltip": 1,
+  "panels": [
+    {
+      "id": 1,
+      "title": "Unique customers today (IST)",
+      "type": "stat",
+      "description": "Customers who have logged in since midnight IST.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT coalesce(max(customers), 0) AS \"Unique customers today (IST)\"\nFROM observability.daily_unique_customers\nWHERE day_ist = (now() AT TIME ZONE 'Asia/Kolkata')::date"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 3,
+      "title": "LLM fallback rate (selected range)",
+      "type": "stat",
+      "description": "Share of messages that needed the LLM but were answered from their keywords because it failed or timed out. Messages that never need the LLM (closing messages and apologies) are left out.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 8,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT coalesce(100.0 * count(*) FILTER (WHERE llm_outcome IN ('keyword-fallback', 'failed')) / nullif(count(*), 0), 0) AS \"Fallback rate\"\nFROM observability.turns\nWHERE $__timeFilter(at) AND llm_outcome <> 'not-needed'"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 10
+              },
+              {
+                "color": "red",
+                "value": 25
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 6,
+      "title": "p95 reply time (selected range)",
+      "type": "stat",
+      "description": "All completed replies in the range.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 0,
+        "w": 8,
+        "h": 4
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT percentile_cont(0.95) WITHIN GROUP (ORDER BY full_reply_ms) / 1000.0 AS \"p95 reply time\"\nFROM observability.turns\nWHERE $__timeFilter(at) AND completed"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 30
+              },
+              {
+                "color": "red",
+                "value": 60
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none"
+      }
+    },
+    {
+      "id": 2,
+      "title": "Daily unique customers (IST)",
+      "type": "barchart",
+      "description": "Distinct users with a successful login on each day, in India Standard Time. Test and benchmark users never log in, so they aren't counted.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 4,
+        "w": 16,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT (day_ist::timestamp AT TIME ZONE 'Asia/Kolkata') AS time, customers AS \"Unique customers\"\nFROM observability.daily_unique_customers\nWHERE (day_ist::timestamp AT TIME ZONE 'Asia/Kolkata') BETWEEN $__timeFrom()::timestamptz - interval '1 day' AND $__timeTo()\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "xField": "time",
+        "xTickLabelRotation": 0,
+        "legend": {
+          "showLegend": false
+        },
+        "tooltip": {
+          "mode": "single"
+        },
+        "barWidth": 0.7,
+        "showValue": "auto"
+      }
+    },
+    {
+      "id": 7,
+      "title": "Logins per day (IST)",
+      "type": "barchart",
+      "description": "Every successful login, including the same customer logging in again.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 16,
+        "y": 4,
+        "w": 8,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "table",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT (day_ist::timestamp AT TIME ZONE 'Asia/Kolkata') AS time, logins AS \"Logins\"\nFROM observability.daily_unique_customers\nWHERE (day_ist::timestamp AT TIME ZONE 'Asia/Kolkata') BETWEEN $__timeFrom()::timestamptz - interval '1 day' AND $__timeTo()\nORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
+      },
+      "options": {
+        "xField": "time",
+        "legend": {
+          "showLegend": false
+        },
+        "showValue": "never"
+      }
+    },
+    {
+      "id": 4,
+      "title": "LLM fallback rate",
+      "type": "timeseries",
+      "description": "Per hour. Replies from the keyword fallback look normal but are less accurate.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 13,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT $__timeGroupAlias(at, '1h'),\n       100.0 * count(*) FILTER (WHERE llm_outcome IN ('keyword-fallback', 'failed')) / nullif(count(*), 0) AS \"Fallback rate\"\nFROM observability.turns\nWHERE $__timeFilter(at) AND llm_outcome <> 'not-needed'\nGROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "percent",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 15,
+            "spanNulls": false
+          },
+          "min": 0,
+          "max": 100,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "orange",
+                "value": 10
+              },
+              {
+                "color": "red",
+                "value": 25
+              }
+            ]
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": false
+        }
+      }
+    },
+    {
+      "id": 5,
+      "title": "p95 reply time",
+      "type": "timeseries",
+      "description": "How long customers wait, from sending a message until the whole reply has arrived: 19 in 20 waits are shorter. Per hour.",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "chatbot-postgres"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 13,
+        "w": 12,
+        "h": 9
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "grafana-postgresql-datasource",
+            "uid": "chatbot-postgres"
+          },
+          "refId": "A",
+          "format": "time_series",
+          "rawQuery": true,
+          "editorMode": "code",
+          "rawSql": "SELECT $__timeGroupAlias(at, '1h'),\n       percentile_cont(0.95) WITHIN GROUP (ORDER BY full_reply_ms) / 1000.0 AS \"p95, all replies\",\n       percentile_cont(0.95) WITHIN GROUP (ORDER BY full_reply_ms) FILTER (WHERE llm_outcome = 'answered') / 1000.0 AS \"p95, answered by the LLM\"\nFROM observability.turns\nWHERE $__timeFilter(at) AND completed\nGROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "custom": {
+            "drawStyle": "line",
+            "lineWidth": 2,
+            "fillOpacity": 10,
+            "spanNulls": false
+          },
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "showLegend": true,
+          "placement": "bottom"
+        }
+      }
+    }
+  ],
+  "templating": {
+    "list": []
+  },
+  "annotations": {
+    "list": []
+  }
+}
