@@ -77,7 +77,26 @@ delivery address, promo code errors and missing cashback. A local LLM served by 
    `--reload` restarts the server whenever a file changes, which is handy while testing. Without it, stop the server
    (Ctrl+C) and start it again after switching branches or pulling, as it keeps running the code it started with.
 
-The frontend is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
+## Chatting in the browser
+
+`chatbot.web` is a small web app with a chat page. Start the API server (step 5), then in another terminal:
+```bash
+uv run python -m chatbot.web
+```
+and open `http://localhost:9233`. It listens on `0.0.0.0` port `9233` by default. Change that with flags or
+environment variables (also readable from `.env`); a flag wins over the variable:
+
+| Flag | Variable | Default | |
+|---|---|---|---|
+| `--host` | `CHATBOT_WEB_HOST` | `0.0.0.0` | address to listen on, e.g. `127.0.0.1` for this machine only |
+| `--port` | `CHATBOT_WEB_PORT` | `9233` | port to listen on |
+| `--api-url` | `CHATBOT_WEB_API_URL` | `http://localhost:5090` | the chatbot API server |
+
+The page passes its requests on to the API through the web app, so the API's `CORS_ALLOWED_ORIGINS` needs no change.
+Each browser gets a user name saved in its local storage, so its conversations are saved together; "New chat" closes
+the conversation and starts another.
+
+The frontend of your own is expected at `http://localhost:5173`. Set `CORS_ALLOWED_ORIGINS` in `.env` to allow other URLs,
 separated by commas.
 
 Messages in the same conversation are processed one at a time, also across several server processes. A message sent

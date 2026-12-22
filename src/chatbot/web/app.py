@@ -1,0 +1,109 @@
+"""A web page for chatting with the chatbot, served together with a proxy to the chatbot API.
+
+The browser only talks to this app, so the API needs no CORS settings for it. Run it with:
+
+    uv run python -m chatbot.web [--host HOST] [--port PORT] [--api-url URL]
+"""
+import argparse
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import httpx
+import uvicorn
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+STATIC_DIR = Path(__file__).parent / "static"
+DEFAULT_HOST = "0.0.0.0"
+DEFAULT_PORT = 9233
+
+# Headers that describe one hop only, so they aren't passed on by the proxy
+HOP_BY_HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "host", "te",
+              "trailer", "upgrade", "proxy-authenticate", "proxy-authorization"}
+
+
+class WebSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_prefix="CHATBOT_WEB_")
+
+    host: str = DEFAULT_HOST
+    port: int = DEFAULT_PORT
+    # The chatbot API server this app passes the browser's requests on to
+    api_url: str = "http://localhost:5090"
+    # A reply can wait for the previous message in its conversation and then for the LLM
+    api_timeout_seconds: float = 300
+
+
+def create_app(api_url: str | None = None, timeout: float | None = None, transport=None) -> FastAPI:
+    settings = WebSettings()
+    base_url = (api_url or settings.api_url).rstrip("/")
+    api_timeout = timeout or settings.api_timeout_seconds
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with httpx.AsyncClient(base_url=base_url, transport=transport,
+                                     timeout=httpx.Timeout(api_timeout, connect=5)) as client:
+            _app.state.client = client
+            yield
+
+    app = FastAPI(title="Chatbot web app", lifespan=lifespan)
+
+    @app.get("/")
+    def index():
+        return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/healthz")
+    def health():
+        return {"status": "ok"}
+
+    @app.api_route("/api/{path:path}", methods=["GET", "POST"])
+    async def proxy(path: str, request: Request):
+        client: httpx.AsyncClient = request.app.state.client
+        upstream_request = client.build_request(
+            request.method, "/api/" + path, params=request.query_params, content=await request.body(),
+            headers={k: v for k, v in request.headers.items() if k.lower() not in HOP_BY_HOP})
+        try:
+            upstream = await client.send(upstream_request, stream=True)
+        except httpx.HTTPError as e:
+            print("Chatbot API unreachable:", repr(e))
+            return JSONResponse(status_code=502, content={"detail": "The chatbot server can't be reached"})
+        headers = {k: v for k, v in upstream.headers.items() if k.lower() not in HOP_BY_HOP}
+        if upstream.headers.get("content-type", "").startswith("text/event-stream"):
+            # Pass each event on as it arrives, instead of waiting for the whole reply
+            headers["X-Accel-Buffering"] = "no"
+            return StreamingResponse(upstream.aiter_raw(), status_code=upstream.status_code, headers=headers,
+                                     media_type="text/event-stream", background=_Close(upstream))
+        try:
+            body = await upstream.aread()
+        finally:
+            await upstream.aclose()
+        return Response(body, status_code=upstream.status_code, headers=headers)
+
+    return app
+
+
+class _Close:
+    # A background task, so the upstream connection closes when the browser's stream ends or disconnects
+    def __init__(self, response: httpx.Response):
+        self.response = response
+
+    async def __call__(self):
+        await self.response.aclose()
+
+
+def main(argv=None):
+    settings = WebSettings()
+    parser = argparse.ArgumentParser(prog="chatbot.web", description="Web app for chatting with the chatbot.")
+    parser.add_argument("--host", default=settings.host,
+                        help="address to listen on (default: %(default)s, or CHATBOT_WEB_HOST)")
+    parser.add_argument("--port", type=int, default=settings.port,
+                        help="port to listen on (default: %(default)s, or CHATBOT_WEB_PORT)")
+    parser.add_argument("--api-url", default=settings.api_url,
+                        help="the chatbot API server (default: %(default)s, or CHATBOT_WEB_API_URL)")
+    args = parser.parse_args(argv)
+    uvicorn.run(create_app(api_url=args.api_url), host=args.host, port=args.port)
+
+
+
+if __name__ == "__main__":
+    main()

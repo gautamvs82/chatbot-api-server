@@ -16,6 +16,7 @@ dependencies = [
     "beautifulsoup4>=4.15.0",
     "fastapi>=0.141.1",
     "fastmcp>=4.1.0",
+    "httpx>=0.28.1",
     "langchain>=1.4.1",
     "langchain-classic>=1.0.8",
     "langchain-core>=1.6.2",
@@ -47,6 +48,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"chatbot.web" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
