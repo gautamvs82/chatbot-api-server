@@ -90,7 +90,8 @@ environment variables (also readable from `.env`); a flag wins over the variable
 |---|---|---|---|
 | `--host` | `CHATBOT_WEB_HOST` | `0.0.0.0` | address to listen on, e.g. `127.0.0.1` for this machine only |
 | `--port` | `CHATBOT_WEB_PORT` | `9233` | port to listen on |
-| `--api-url` | `CHATBOT_WEB_API_URL` | `http://localhost:5090` | the chatbot API server |
+| `--api-url` | `CHATBOT_WEB_API_URL` | `http://localhost:5090` | the chatbot API server, `https://...` for the Compose one |
+| `--api-ca-cert` | `CHATBOT_WEB_API_CA_CERT` | system's | certificate to trust for an `https` API, see [HTTPS](#https) |
 
 The page passes its requests on to the API through the web app, so the API's `CORS_ALLOWED_ORIGINS` needs no change.
 Each browser gets a user name saved in its local storage, so its conversations are saved together; "New chat" closes
@@ -109,10 +110,11 @@ while the previous one is still being answered waits for it, and gets `409 Confl
 several server processes, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on this
 machine.
 ```bash
+deploy/certs/generate.sh                 # once: a self-signed certificate, see "HTTPS" below
 docker compose up --build -d
-curl http://localhost:8080/readyz        # {"status":"ready","database":"ok"}
+curl --cacert deploy/certs/server.crt https://localhost:8443/readyz   # {"status":"ready","database":"ok"}
 ```
-The API is then at `http://localhost:8080`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
+The API is then at `https://localhost:8443`. Change the settings with `CHATBOT_*` variables in the shell or in `.env`,
 for example `CHATBOT_API_REPLICAS=4 docker compose up -d` (then `docker compose restart nginx`, which only looks up the
 API containers when it starts):
 
@@ -120,7 +122,7 @@ API containers when it starts):
 |---|---|---|
 | `CHATBOT_API_REPLICAS` | `2` | API containers |
 | `CHATBOT_API_WORKERS` | `2` | server processes in each API container |
-| `CHATBOT_PORT` | `8080` | port of the load balancer |
+| `CHATBOT_HTTPS_PORT` | `8443` | HTTPS port of the load balancer |
 | `CHATBOT_LLM_BASE_URL` | `http://host.docker.internal:11434` | the LLM server, as seen from a container |
 | `CHATBOT_LLM_PROVIDER`, `CHATBOT_LLM_MODEL`, `CHATBOT_LLM_TIMEOUT_SECONDS` | as in [The LLM](#the-llm) | |
 | `CHATBOT_DB_NAME`, `CHATBOT_DB_USER`, `CHATBOT_DB_PASSWORD` | `chatbot` | the database in the `postgres` container |
@@ -142,6 +144,29 @@ API containers when it starts):
 - **Outside Compose:** `CORS_ALLOWED_ORIGINS` sets the frontend URLs, `WEB_CONCURRENCY` the number of server
   processes for `uvicorn` (without `--reload`), and a load balancer must pass streamed replies on without buffering
   them, as `deploy/nginx/nginx.conf` does.
+
+## HTTPS
+
+The load balancer in Compose only speaks HTTPS (TLS 1.2 and 1.3): nothing listens on plain HTTP. It terminates TLS and
+passes requests on to the API containers over the private Docker network, which isn't published to the host.
+
+- **Certificate.** `deploy/certs/generate.sh` makes a self-signed one, valid for `localhost`, `127.0.0.1` and `::1` and
+  for a year, in `deploy/certs/server.crt` and `server.key` (git-ignored). For another host name, pass it:
+  `deploy/certs/generate.sh api.example.com`. For a real deployment save a certificate from your CA or Let's Encrypt
+  under the same two names. After replacing it, run `docker compose restart nginx`.
+- **Callers must trust it.** A self-signed certificate is its own CA, so give `server.crt` to the caller:
+  `curl --cacert deploy/certs/server.crt https://localhost:8443/...`, `REQUESTS_CA_BUNDLE=deploy/certs/server.crt` for
+  the benchmark (with `--url https://localhost:8443`), or `--api-ca-cert` for the web app below. Certificates are
+  always verified; there is no option to turn that off.
+- **Without Compose,** uvicorn can serve HTTPS itself:
+  `uv run uvicorn chatbot.main:app --host 0.0.0.0 --port 5090 --ssl-certfile deploy/certs/server.crt --ssl-keyfile deploy/certs/server.key`.
+- **The web app** talks to the API over HTTPS when given an `https://` URL, and prints a warning for plain HTTP to
+  anything but this machine:
+  ```bash
+  uv run python -m chatbot.web --api-url https://localhost:8443 --api-ca-cert deploy/certs/server.crt
+  ```
+  Without `--api-ca-cert` it trusts the system's authorities, which is right for a certificate from a real CA. The
+  page itself is still served over HTTP on port 9233; put it behind your own TLS proxy to serve it over HTTPS.
 
 ## The LLM
 

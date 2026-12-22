@@ -5,8 +5,10 @@ The browser only talks to this app, so the API needs no CORS settings for it. Ru
     uv run python -m chatbot.web [--host HOST] [--port PORT] [--api-url URL]
 """
 import argparse
+import ssl
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlparse
 
 import httpx
 import uvicorn
@@ -30,18 +32,30 @@ class WebSettings(BaseSettings):
     port: int = DEFAULT_PORT
     # The chatbot API server this app passes the browser's requests on to
     api_url: str = "http://localhost:5090"
+    # A certificate (or CA certificate) file to trust for an https API server, e.g. its self-signed certificate. Empty:
+    # the system's trusted authorities. The API's certificate is always checked.
+    api_ca_cert: str = ""
     # A reply can wait for the previous message in its conversation and then for the LLM
     api_timeout_seconds: float = 300
 
 
-def create_app(api_url: str | None = None, timeout: float | None = None, transport=None) -> FastAPI:
+def api_ssl_context(ca_cert: str | None) -> ssl.SSLContext:
+    # Verifies the API's certificate and its host name. With ca_cert, only certificates it vouches for are trusted.
+    return ssl.create_default_context(cafile=ca_cert) if ca_cert else ssl.create_default_context()
+
+
+def create_app(api_url: str | None = None, timeout: float | None = None, transport=None,
+               ca_cert: str | None = None) -> FastAPI:
     settings = WebSettings()
     base_url = (api_url or settings.api_url).rstrip("/")
+    ca_cert = ca_cert if ca_cert is not None else settings.api_ca_cert
+    if base_url.startswith("http://") and urlparse(base_url).hostname not in ("localhost", "127.0.0.1", "::1"):
+        print("WARNING: %s is plain HTTP: messages travel unencrypted. Use an https:// URL." % base_url)
     api_timeout = timeout or settings.api_timeout_seconds
 
     @asynccontextmanager
     async def lifespan(_app):
-        async with httpx.AsyncClient(base_url=base_url, transport=transport,
+        async with httpx.AsyncClient(base_url=base_url, transport=transport, verify=api_ssl_context(ca_cert),
                                      timeout=httpx.Timeout(api_timeout, connect=5)) as client:
             _app.state.client = client
             yield
@@ -100,8 +114,11 @@ def main(argv=None):
                         help="port to listen on (default: %(default)s, or CHATBOT_WEB_PORT)")
     parser.add_argument("--api-url", default=settings.api_url,
                         help="the chatbot API server (default: %(default)s, or CHATBOT_WEB_API_URL)")
+    parser.add_argument("--api-ca-cert", default=settings.api_ca_cert,
+                        help="certificate file to trust for an https API server, e.g. deploy/certs/server.crt "
+                             "(default: the system's, or CHATBOT_WEB_API_CA_CERT)")
     args = parser.parse_args(argv)
-    uvicorn.run(create_app(api_url=args.api_url), host=args.host, port=args.port)
+    uvicorn.run(create_app(api_url=args.api_url, ca_cert=args.api_ca_cert), host=args.host, port=args.port)
 
 
 

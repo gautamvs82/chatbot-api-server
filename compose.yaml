@@ -1,9 +1,10 @@
 # The API behind a load balancer, with PostgreSQL behind PgBouncer. The LLM runs outside, by default the Ollama on
 # this machine. Start it with:
 #
+#   deploy/certs/generate.sh
 #   docker compose up --build -d
 #
-# The API is then at http://localhost:8080. The settings below can be changed with CHATBOT_* variables in the shell
+# The API is then at https://localhost:8443. The settings below can be changed with CHATBOT_* variables in the shell
 # or in .env. They have their own names, so the .env settings for running the server outside Docker don't leak in.
 name: chatbot
 
@@ -65,9 +66,11 @@ services:
   nginx:
     image: nginx:1.29-alpine
     ports:
-      - "${CHATBOT_PORT:-8080}:80"
+      - "${CHATBOT_HTTPS_PORT:-8443}:443"
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/certs/server.crt:/etc/nginx/certs/server.crt:ro
+      - ./deploy/certs/server.key:/etc/nginx/certs/server.key:ro
     depends_on:
       api:
         condition: service_healthy

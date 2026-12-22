@@ -66,3 +66,16 @@ def test_prepared_statements_can_be_turned_off_for_pgbouncer(monkeypatch, prepar
     assert create_engine.call_args.kwargs["connect_args"] == connect_args
     url = create_engine.call_args.args[0]
     assert (url.host, url.database) == ("db", "chatbot")
+
+
+def test_load_balancer_only_serves_https():
+    from pathlib import Path
+    nginx = Path("deploy/nginx/nginx.conf").read_text()
+    listens = re.findall(r"^\s*listen\s+([^;]+);", nginx, re.MULTILINE)
+    assert listens == ["443 ssl"]
+    assert "ssl_protocols TLSv1.2 TLSv1.3;" in nginx
+    compose = Path("compose.yaml").read_text()
+    assert ":443\"" in compose and ":80\"" not in compose
+    # The key is only ever mounted, never copied into an image or committed
+    gitignore = Path(".gitignore").read_text()
+    assert "deploy/certs/*.key" in gitignore and "deploy/certs/*.crt" in gitignore

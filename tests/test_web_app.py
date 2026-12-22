@@ -76,3 +76,24 @@ def test_host_and_port_come_from_flags_or_environment(monkeypatch):
     assert run_main(monkeypatch, [], {"CHATBOT_WEB_HOST": "::1", "CHATBOT_WEB_PORT": "7000"}) == \
         {"host": "::1", "port": 7000}
     assert run_main(monkeypatch, ["--port", "1"], {"CHATBOT_WEB_PORT": "7000"})["port"] == 1
+
+
+def test_api_certificate_is_always_verified():
+    import ssl
+    from chatbot.web.app import api_ssl_context
+    for context in (api_ssl_context(None), api_ssl_context("")):
+        assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_a_missing_ca_certificate_file_is_an_error_not_a_silent_fallback():
+    from chatbot.web.app import api_ssl_context
+    with pytest.raises(FileNotFoundError):
+        api_ssl_context("/nonexistent/server.crt")
+
+
+def test_warns_about_plain_http_to_another_host(capsys):
+    create_app(api_url="http://api.example.com")
+    assert "plain HTTP" in capsys.readouterr().out
+    create_app(api_url="http://localhost:5090")
+    create_app(api_url="https://api.example.com")
+    assert capsys.readouterr().out == ""
